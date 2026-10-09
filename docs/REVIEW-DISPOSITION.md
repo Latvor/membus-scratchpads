@@ -24,3 +24,5 @@ Actual observe claude3 read5192436 and returned18 located observations in eco e4
 | O18 | Retained source-confirmed nativefolder/chromeonly boundaries andcommission tests, expandedalias lifecycle/race/unknown tests. Sourcewitness outside repo saved. |
 
 Owner dependencies: exact typed schema freeze, caller holder-token tags/retirement evidence, safe hostevent integration, store/registry/lease/scans implementation and capacity reserve. Native folders unchanged; no reaper installed. Lane88 question delivered and any answer is separate located evidence.
+
+Late row498 E-d46aaf8e64b342c8881738d706bb7337 is consumed in PLAN section8: no native finished source, explicit owner/founder closure, evidence/task/rotation constraints, current chrome-only retention and age-based claude off. Daily retention closure-drain is lane88's future proposal, not selected event-driven polling or native deletion. Narrow described worktree reopened, source disposition merged/pushed/closed; original verification-v1.json preserved. Original18 review dispositions still hold.

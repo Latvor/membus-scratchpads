@@ -109,3 +109,28 @@ limit. Independent restart readbacks matched the full partial and sealed
 snapshots at epochs 1, 2 and 3. This used the same measured SDK resident binary.
 It establishes that fixture's representation headroom, not a production namespace
 reserve, general throughput result or installed reaper acceptance.
+
+## Independent association qualification
+
+The amended deterministic and dense physical controls construct expected pins
+from admitted issued create/pin requests, independently hashing each exact request,
+and apply the references from issued owner closure operations. They compare exact
+holder kind, ID and generation, pin operation ID, request digest and closure
+reference, including cardinality and duplicate detection. Open, partial and sealed
+documents are checked against those expectations; the physical receiver checks
+them again after both restarts. Snapshot equality remains supplementary evidence.
+The dense control preserves the original 200-NUL-byte identities and references.
+
+A compact deterministic case uses two generations with the same session ID and
+an alias with the same ID/generation as one session, plus differing closure
+references. Deliberately altered result copies with collapsed holder tokens,
+reassociated witnesses, changed provenance or missing/duplicate pins must fail
+the oracle. These are synthetic oracle controls, not observed production defects.
+The amended suite has 19 deterministic controls. Production code and dependencies
+are unchanged from the preceding closure representation qualification, so its
+CLI/update/race and uncertainty receivers retain their stated applicability.
+
+PLAN's historical approximately 51.2-second calculation assumes 50 ms per flush.
+The selected SDK resident's isolated serial flush path bypasses gathering and
+spacing; that calculation is not a current latency floor. No throughput or
+population performance qualification is claimed.

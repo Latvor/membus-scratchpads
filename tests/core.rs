@@ -1,4 +1,6 @@
 use membus_scratchpads::*;
+mod common;
+use common::{associations_match, expected_pin};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -706,6 +708,7 @@ fn metadata_overflow_and_unknown_alias_admission_have_no_fresh_write() {
 #[test]
 fn escaped_near_limit_admission_keeps_partial_and_final_closure_encodable() {
     let mut c = core(Memory::default());
+    let mut expected_pins = Vec::new();
     let mut admitted = Vec::new(); let mut refused = false;
     for i in 0..90 {
         let t = Token::new(&format!("{i:03}{}", "\0".repeat(197)), &"\0".repeat(200));
@@ -714,8 +717,10 @@ fn escaped_near_limit_admission_keeps_partial_and_final_closure_encodable() {
             else { Action::Pin { doc_id: "dense".into(), expected: c.document("dense").unwrap().version, holder: Holder::Session(t.clone()) } };
         let op = format!("dense-pin-{i}"); let writes = c.backend.state.lock().unwrap().writes; let allowance = c.capacity.remaining().unwrap();
         let before = c.document("dense").ok();
-        match c.execute(&req(&op, "owner", action)) {
-            Ok(_) => admitted.push(t),
+        let request = req(&op, "owner", action);
+        let pin = expected_pin(&request);
+        match c.execute(&request) {
+            Ok(_) => { admitted.push(t); expected_pins.push(pin); },
             Err(Error::Capacity) => {
                 assert!(i > 0); assert_eq!(c.document("dense").ok(), before);
                 assert_eq!(c.intent(&op), Err(Error::NotFound)); assert_eq!(writes,c.backend.state.lock().unwrap().writes);
@@ -725,16 +730,18 @@ fn escaped_near_limit_admission_keeps_partial_and_final_closure_encodable() {
         }
     }
     assert!(admitted.len() > 1);
+    assert!(associations_match(&c.document("dense").unwrap().record.value.pins, &expected_pins));
     println!("dense admitted pins={}, open encoded bytes={}, growth refused={refused}",admitted.len(),serde_json::to_vec(&c.document("dense").unwrap().record).unwrap().len());
     let witness = "\0".repeat(200);
     c.capacity = Capacity::owned_pilot(0, 8*1048576, 0);
     for (i,t) in admitted.iter().enumerate() {
         let expected = c.holder(t).unwrap().version;
         c.execute(&req(&format!("dense-close-{i}"), "owner", Action::HolderClose { token:t.clone(), expected, closure_ref:witness.clone() })).unwrap();
+        expected_pins[i].closure_ref = Some(witness.clone());
         if i == 0 {
             let p = reconcile(&mut c,"dense","partial-closure"); assert!(!p.sealed);
             let d = c.document("dense").unwrap(); assert_eq!(d.record.value.body_bytes,Some(vec![255;MAX_BODY]));
-            assert_eq!(d.record.value.pins[0].closure_ref.as_deref(),Some(witness.as_str()));
+            assert!(associations_match(&d.record.value.pins, &expected_pins));
         }
     }
     let expected = c.document("dense").unwrap().version;
@@ -742,9 +749,76 @@ fn escaped_near_limit_admission_keeps_partial_and_final_closure_encodable() {
     let out = c.execute(&req(&"\0".repeat(200),"reconciler",Action::Reconcile{doc_id:"dense".into(),expected})).unwrap();
     assert!(out.sealed,"all admitted holds must remain representable at closure");
     let sealed = c.document("dense").unwrap(); assert!(sealed.record.value.body_bytes.is_none());
-    assert!(sealed.record.value.pins.iter().all(|p|p.closure_ref.as_deref()==Some(witness.as_str())));
+    assert!(associations_match(&sealed.record.value.pins, &expected_pins));
+    // Synthetic oracle control, not an observed production mutation.
+    let mut collapsed = sealed.record.value.pins.clone();
+    collapsed[1].holder = collapsed[0].holder.clone();
+    assert!(!associations_match(&collapsed, &expected_pins));
     assert!(serde_json::to_vec(&sealed.record).unwrap().len() <= MAX_METADATA);
     assert!(refused,"the prior 90-pin expansion witness must now refuse growth before the unsafe range");
+}
+
+#[test]
+fn issued_association_oracle_distinguishes_generations_witnesses_and_provenance() {
+    let mut c = core(Memory::default());
+    let old = Token::new("same-id", "old");
+    let new = Token::new("same-id", "new");
+    let alias = Token::new("same-id", "new");
+    register(&mut c, &old, "owner"); register(&mut c, &new, "owner");
+    c.execute(&req("association-alias", "scope", Action::AliasCreate {
+        token: alias.clone(), bound_sessions: vec![new.clone()],
+    })).unwrap();
+    let mut expected_pins = Vec::new();
+    for (i, holder) in [Holder::Session(old.clone()), Holder::Session(new.clone()), Holder::Alias(alias.clone())].into_iter().enumerate() {
+        let action = if i == 0 {
+            Action::Create { doc_id: "associations".into(), holder, body_bytes: b"retained".to_vec() }
+        } else {
+            Action::Pin { doc_id: "associations".into(), expected: c.document("associations").unwrap().version, holder }
+        };
+        let request = req(&format!("association-pin-{i}"), "owner", action);
+        let pin = expected_pin(&request);
+        c.execute(&request).unwrap(); expected_pins.push(pin);
+    }
+    assert!(associations_match(&c.document("associations").unwrap().record.value.pins, &expected_pins));
+    let version = c.holder(&old).unwrap().version;
+    c.execute(&req("close-old-association", "owner", Action::HolderClose {
+        token: old, expected: version, closure_ref: "old-generation-owner-close".into(),
+    })).unwrap();
+    expected_pins[0].closure_ref = Some("old-generation-owner-close".into());
+    assert!(!reconcile(&mut c, "associations", "association-partial").sealed);
+    let partial = c.document("associations").unwrap();
+    assert_eq!(partial.record.value.body_bytes, Some(b"retained".to_vec()));
+    assert!(associations_match(&partial.record.value.pins, &expected_pins));
+    let version = c.holder(&new).unwrap().version;
+    c.execute(&req("close-new-association", "owner", Action::HolderClose {
+        token: new, expected: version, closure_ref: "new-generation-owner-close".into(),
+    })).unwrap();
+    let version = c.alias(&alias).unwrap().version;
+    c.execute(&req("close-alias-association", "scope", Action::AliasClose {
+        token: alias, expected: version, closure_ref: "alias-scope-close".into(),
+    })).unwrap();
+    expected_pins[1].closure_ref = Some("new-generation-owner-close".into());
+    expected_pins[2].closure_ref = Some("alias-scope-close".into());
+    assert!(reconcile(&mut c, "associations", "association-final").sealed);
+    let sealed = c.document("associations").unwrap();
+    assert!(associations_match(&sealed.record.value.pins, &expected_pins));
+    // Deliberately altered copies qualify only the oracle, not production behavior.
+    let original = sealed.record.value.pins;
+    let mut altered = original.clone(); altered[1].holder = altered[0].holder.clone();
+    assert!(!associations_match(&altered, &expected_pins));
+    let mut altered = original.clone(); let witness = altered[0].closure_ref.clone();
+    altered[0].closure_ref = altered[1].closure_ref.clone(); altered[1].closure_ref = witness;
+    assert!(!associations_match(&altered, &expected_pins));
+    let mut altered = original.clone(); altered[0].op_id.push('x');
+    assert!(!associations_match(&altered, &expected_pins));
+    let mut altered = original.clone(); altered[0].payload_digest.push('0');
+    assert!(!associations_match(&altered, &expected_pins));
+    let mut altered = original.clone(); altered.pop();
+    assert!(!associations_match(&altered, &expected_pins));
+    let mut altered = original.clone(); altered.push(original[0].clone());
+    assert!(!associations_match(&altered, &expected_pins));
+    let mut reordered = original; reordered.reverse();
+    assert!(associations_match(&reordered, &expected_pins));
 }
 
 #[test]

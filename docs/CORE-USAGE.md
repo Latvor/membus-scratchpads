@@ -45,8 +45,9 @@ records supply those actual references. Explicit final unbind closes the alias.
 
 Binding to an existing alias requires a verified open member of its prior bound
 set. An unreconciled alias marker cannot extend a generation whose prior members
-all durably closed. Unknown prior membership refuses admission while retaining
-the existing alias. After a binding CAS, only the newly bound member needs a live
+all durably closed. If no prior member is verified open, unknown membership
+refuses admission as unknown while retaining the alias; unknown members do not
+veto a separately verified open member. After a binding CAS, only the newly bound member needs a live
 postcheck: an older closed A does not invalidate open B and newly bound C. A close
 overlapping bind can follow the prior-member validation; whole-alias CAS still
 prevents binding through a persisted alias seal. A newly bound member closing at
@@ -87,6 +88,23 @@ conservative charges and known reconciliation evidence. Capacity planning must
 count original bodies in completed create intents and their completion rewrites,
 as well as current documents, pins and permanent seals; live-document count alone
 does not represent cumulative resident or log demand.
+
+Growth admission also checks a conservative future closure representation against
+the unchanged metadata and full-record limits. It reserves encoded space for each
+open pin's permitted 200-byte closure reference, holder/alias closure references,
+a later 200-byte operation ID, and numeric envelope widths. Six-byte JSON escapes
+are included; the accepted UTF-8 string domain is unchanged. The template is never
+persisted and does not shorten actual witnesses. Create/pin/re-pin/update and
+holder/alias admission use this same calculation before growth writes or charges.
+
+Actual closure, unpin and postcheck writes still check both fixed encoding limits;
+they do not need another hypothetical growth reserve. Already captured pin
+witnesses are retained at their actual bytes. A former candidate's admitted record
+can still close when its actual closure fits; the new admission rule does not
+retroactively guarantee every older record can close. An oversized actual closure
+remains a visible retained-data hold for its owner. Numeric revision overflow also
+refuses; reserving decimal widths does not promise unlimited mutation history.
+This is representation headroom, separate from real state/log-byte reservation.
 
 CLI mutations require `--caller`, `--op-id`, explicit capacity arguments and
 `--expected` for existing records. For example, after registering a holder:

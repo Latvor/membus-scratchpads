@@ -75,3 +75,37 @@ The build record associates that binary with `cargo build --offline --locked -p
 membus --bin membus`, the locked candidate and compiler identity. Raw test output,
 build record, binary digest and revised receiving JSON are retained in `var/`.
 The fixture's configured source string alone is not binary identity evidence.
+
+## Closure representation controls
+
+A newly executed regression reproduced the former boundary: 90 legal escaped
+session pins with a 64 KiB body were admitted, then final reconciliation with
+permitted 200-NUL-byte references returned `Capacity` despite ample closure
+allowance. The raw failing result is retained separately from corrected runs.
+
+Growth now validates worst permitted closure-reference and changing-envelope
+encoding before publishing intent, charging allowance or mutating state. Both
+the 256 KiB metadata and 1 MiB record limits remain. Closure writes validate their
+actual representation. No string restriction, evidence truncation, limit bypass,
+storage split or global capacity service was added. The tests also retain actual
+encodable closure of a former admitted record shape, without claiming universal
+retroactive compatibility.
+
+The corrected suite contains 18 deterministic and three physical controls. It
+covers the prior unsafe growth, accepted escaped populations, partial/final
+closure, short-ID 128-pin populations, owner unpin, interrupted-pin postcheck
+with a body-sized rewrite, holder/alias closure and maximally escaped changing
+operation IDs. Exact closure witnesses are compared, not replaced with shorter
+references. The prior insufficient-byte-allowance retention/replenishment control
+remains separate.
+
+The added physical receiver admitted 69 dense pins and refused the next unsafe
+growth without document change, fresh intent, backend CAS or allowance change.
+After all but the final holder explicitly closed, partial reconciliation retained
+the complete 64 KiB body and exact closure references. Its record was 521,587 bytes,
+including 259,446 metadata bytes. Final explicit closure and a 200-byte escaped
+operation ID produced a 261,830-byte sealed record, within the fixed metadata
+limit. Independent restart readbacks matched the full partial and sealed
+snapshots at epochs 1, 2 and 3. This used the same measured SDK resident binary.
+It establishes that fixture's representation headroom, not a production namespace
+reserve, general throughput result or installed reaper acceptance.

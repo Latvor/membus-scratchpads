@@ -702,3 +702,103 @@ fn metadata_overflow_and_unknown_alias_admission_have_no_fresh_write() {
     assert_eq!(c.execute(&req("unknown-prior-members", "scope", Action::AliasBind { token: alias.clone(), expected: av, session: fresh })), Err(Error::UnknownHolder));
     assert_eq!(c.alias(&alias).unwrap().version, av); assert_eq!(writes, c.backend.state.lock().unwrap().writes);
 }
+
+#[test]
+fn escaped_near_limit_admission_keeps_partial_and_final_closure_encodable() {
+    let mut c = core(Memory::default());
+    let mut admitted = Vec::new(); let mut refused = false;
+    for i in 0..90 {
+        let t = Token::new(&format!("{i:03}{}", "\0".repeat(197)), &"\0".repeat(200));
+        c.execute(&req(&format!("dense-register-{i}"), "owner", Action::HolderRegister { token: t.clone(), registration_ref: "ref".into() })).unwrap();
+        let action = if i == 0 { Action::Create { doc_id: "dense".into(), holder: Holder::Session(t.clone()), body_bytes: vec![255;MAX_BODY] } }
+            else { Action::Pin { doc_id: "dense".into(), expected: c.document("dense").unwrap().version, holder: Holder::Session(t.clone()) } };
+        let op = format!("dense-pin-{i}"); let writes = c.backend.state.lock().unwrap().writes; let allowance = c.capacity.remaining().unwrap();
+        let before = c.document("dense").ok();
+        match c.execute(&req(&op, "owner", action)) {
+            Ok(_) => admitted.push(t),
+            Err(Error::Capacity) => {
+                assert!(i > 0); assert_eq!(c.document("dense").ok(), before);
+                assert_eq!(c.intent(&op), Err(Error::NotFound)); assert_eq!(writes,c.backend.state.lock().unwrap().writes);
+                assert_eq!(allowance,c.capacity.remaining().unwrap()); refused = true; break;
+            }
+            Err(e) => panic!("unexpected admission: {e:?}"),
+        }
+    }
+    assert!(admitted.len() > 1);
+    println!("dense admitted pins={}, open encoded bytes={}, growth refused={refused}",admitted.len(),serde_json::to_vec(&c.document("dense").unwrap().record).unwrap().len());
+    let witness = "\0".repeat(200);
+    c.capacity = Capacity::owned_pilot(0, 8*1048576, 0);
+    for (i,t) in admitted.iter().enumerate() {
+        let expected = c.holder(t).unwrap().version;
+        c.execute(&req(&format!("dense-close-{i}"), "owner", Action::HolderClose { token:t.clone(), expected, closure_ref:witness.clone() })).unwrap();
+        if i == 0 {
+            let p = reconcile(&mut c,"dense","partial-closure"); assert!(!p.sealed);
+            let d = c.document("dense").unwrap(); assert_eq!(d.record.value.body_bytes,Some(vec![255;MAX_BODY]));
+            assert_eq!(d.record.value.pins[0].closure_ref.as_deref(),Some(witness.as_str()));
+        }
+    }
+    let expected = c.document("dense").unwrap().version;
+    // Maximal escaped operation identity also expands the changing record envelope.
+    let out = c.execute(&req(&"\0".repeat(200),"reconciler",Action::Reconcile{doc_id:"dense".into(),expected})).unwrap();
+    assert!(out.sealed,"all admitted holds must remain representable at closure");
+    let sealed = c.document("dense").unwrap(); assert!(sealed.record.value.body_bytes.is_none());
+    assert!(sealed.record.value.pins.iter().all(|p|p.closure_ref.as_deref()==Some(witness.as_str())));
+    assert!(serde_json::to_vec(&sealed.record).unwrap().len() <= MAX_METADATA);
+    assert!(refused,"the prior 90-pin expansion witness must now refuse growth before the unsafe range");
+}
+
+#[test]
+fn closure_space_supports_unpin_postcheck_body_rewrite_and_alias_close_envelope() {
+    let witness = "\0".repeat(200);
+    let mut c = core(Memory::default()); let a = Token::new("A","1"); let b = Token::new("B","1");
+    register(&mut c,&a,"owner"); register(&mut c,&b,"owner");
+    let v = c.execute(&req("large-create","owner",Action::Create{doc_id:"D".into(),holder:Holder::Session(a.clone()),body_bytes:vec![255;MAX_BODY]})).unwrap().version;
+    let pin = req("interrupted-pin","owner",Action::Pin{doc_id:"D".into(),expected:v,holder:Holder::Session(b.clone())});
+    c.backend.fail_after_doc = true; assert!(matches!(c.execute(&pin),Err(Error::Uncertain(_))));
+    let hv = c.holder(&b).unwrap().version;
+    c.execute(&req("close-B-wide","owner",Action::HolderClose{token:b,expected:hv,closure_ref:witness.clone()})).unwrap();
+    c.capacity = Capacity::owned_pilot(0,4*1048576,0);
+    assert_eq!(c.execute(&pin),Err(Error::HolderClosed));
+    let d = c.document("D").unwrap(); assert_eq!(d.record.value.body_bytes,Some(vec![255;MAX_BODY]));
+    assert_eq!(d.record.value.pins[1].closure_ref.as_deref(),Some(witness.as_str()));
+    c.execute(&req(&"\0".repeat(200),"owner",Action::Unpin{doc_id:"D".into(),expected:d.version,holder:Holder::Session(a),closure_ref:witness.clone()})).unwrap();
+    assert!(c.document("D").unwrap().record.value.body_bytes.is_some());
+    assert!(reconcile(&mut c,"D","seal-after-unpin").sealed);
+
+    let mut c = core(Memory::default()); let alias = Token::new("dense-alias","1"); let mut version = 0; let mut bound = 0;
+    for i in 0..MAX_PINS {
+        let t = Token::new(&format!("{i:03}{}","\0".repeat(197)),&"\0".repeat(200));
+        c.execute(&req(&format!("alias-holder-{i}"),"owner",Action::HolderRegister{token:t.clone(),registration_ref:"ref".into()})).unwrap();
+        let action = if i==0 {Action::AliasCreate{token:alias.clone(),bound_sessions:vec![t]}} else {Action::AliasBind{token:alias.clone(),expected:version,session:t}};
+        let writes = c.backend.state.lock().unwrap().writes; let allowance = c.capacity.remaining().unwrap();
+        match c.execute(&req(&format!("dense-bind-{i}"),"scope",action)) {
+            Ok(out) => {version=out.version;bound+=1;},
+            Err(Error::Capacity) => { assert_eq!(c.alias(&alias).unwrap().version,version);assert_eq!(writes,c.backend.state.lock().unwrap().writes);assert_eq!(allowance,c.capacity.remaining().unwrap());break; },
+            Err(e) => panic!("unexpected alias admission: {e:?}"),
+        }
+    }
+    assert!(bound>1 && bound<MAX_PINS);
+    c.execute(&req(&"\0".repeat(200),"scope",Action::AliasClose{token:alias.clone(),expected:version,closure_ref:witness.clone()})).unwrap();
+    let closed = c.alias(&alias).unwrap();assert_eq!(closed.record.value.closure_ref,Some(witness));
+    assert!(serde_json::to_vec(&closed.record).unwrap().len()<=MAX_METADATA);
+}
+
+#[test]
+fn legacy_record_keeps_actual_encodable_closure_without_retroactive_growth_promise() {
+    let mut c=core(Memory::default());let mut pins=Vec::new();
+    for i in 0..90 {
+        let t=Token::new(&format!("{i:03}{}","\0".repeat(197)),&"\0".repeat(200));
+        c.execute(&req(&format!("legacy-holder-{i}"),"owner",Action::HolderRegister{token:t.clone(),registration_ref:"ref".into()})).unwrap();
+        pins.push(Pin{holder:Holder::Session(t),closure_ref:None,op_id:format!("legacy-pin-{i}"),payload_digest:"0".repeat(64)});
+    }
+    // Read-compatibility fixture with the former admitted record shape, not a migration.
+    let record=Record{protocol:PROTOCOL.into(),record_kind:"document".into(),revision:1,last_op_id:"legacy".into(),payload_digest:"0".repeat(64),
+        value:Document{doc_id:"legacy".into(),owner_claim:"owner".into(),body_bytes:Some(vec![1]),body_revision:1,pins:pins.clone(),sealed:false}};
+    let bytes=serde_json::to_vec(&record).unwrap();assert!(bytes.len()<MAX_METADATA);
+    c.backend.cas(&document_key("legacy").unwrap(),0,&bytes,"fixture").unwrap();
+    for (i,p) in pins.into_iter().enumerate() {
+        let Holder::Session(t)=p.holder else {panic!("session")};let expected=c.holder(&t).unwrap().version;
+        c.execute(&req(&format!("legacy-close-{i}"),"owner",Action::HolderClose{token:t,expected,closure_ref:"owner-act".into()})).unwrap();
+    }
+    assert!(reconcile(&mut c,"legacy","legacy-seal").sealed);
+}

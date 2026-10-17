@@ -55,10 +55,11 @@ impl Backend for CutDocumentReply {
         self.inner.cas(key, expected, bytes, op)
     }
 }
-struct CountDocumentCas<B> { inner: B, document_cas: usize }
+struct CountDocumentCas<B> { inner: B, document_cas: usize, total_cas: usize }
 impl<B: Backend> Backend for CountDocumentCas<B> {
     fn get(&mut self, key: &str) -> Result<Option<(u64, Vec<u8>)>> { self.inner.get(key) }
     fn cas(&mut self, key: &str, expected: u64, bytes: &[u8], op: &str) -> Result<u64> {
+        self.total_cas += 1;
         if key == document_key("uncertain-note")? { self.document_cas += 1; }
         self.inner.cas(key, expected, bytes, op)
     }
@@ -495,7 +496,7 @@ fn physical_sdk_lost_reply_incomplete_intent_recovers_across_resident_epoch_with
     let _s2 = server(&root, &pipe, 2);
     let c = connect(&pipe); let new_epoch = c.backend.client.negotiated().epoch;
     assert_ne!(old_epoch, new_epoch);
-    let mut recovered = Core::new(CountDocumentCas { inner: c.backend, document_cas: 0 }, c.capacity, &contract_digest()).unwrap();
+    let mut recovered = Core::new(CountDocumentCas { inner: c.backend, document_cas: 0, total_cas: 0 }, c.capacity, &contract_digest()).unwrap();
     assert_eq!(recovered.execute(&request).unwrap().version, applied.version);
     assert_eq!(recovered.document("uncertain-note").unwrap(), applied);
     assert!(recovered.intent("uncertain-create").unwrap().record.value.completed);
@@ -508,4 +509,62 @@ fn physical_sdk_lost_reply_incomplete_intent_recovers_across_resident_epoch_with
         "server_binary_sha256":std::env::var("SCRATCH_TEST_SERVER_SHA256").unwrap(),"contract_sha256":contract_digest(),"elapsed_dedup_expiry_test":false});
     fs::write(root.join("receiving.json"),serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     println!("{}",serde_json::to_string(&report).unwrap()); println!("uncertain receiving evidence: {}",root.display());
+}
+
+#[test]
+fn near_limit_escaped_holds_close_with_exact_evidence_and_restart_readback() {
+    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("var").join(format!("dense-{}-{stamp}",std::process::id()));
+    fs::create_dir_all(&root).unwrap(); let pipe=format!(r"\\.\pipe\scratch-dense-{}-{stamp}",std::process::id());
+    let mut server1=server(&root,&pipe,1); let initial=connect(&pipe);let epoch1=initial.backend.client.negotiated().epoch;
+    let mut c=Core::new(CountDocumentCas{inner:initial.backend,document_cas:0,total_cas:0},initial.capacity,&contract_digest()).unwrap();
+    let mut admitted=Vec::new();let mut refused=false;
+    for i in 0..90 {
+        let t=Token::new(&format!("{i:03}{}","\0".repeat(197)),&"\0".repeat(200));
+        c.execute(&req(&format!("dense-holder-{i}"),Action::HolderRegister{token:t.clone(),registration_ref:"owned dense registration".into()})).unwrap();
+        let action=if i==0 {Action::Create{doc_id:"dense-note".into(),holder:Holder::Session(t.clone()),body_bytes:vec![255;MAX_BODY]}}
+            else {Action::Pin{doc_id:"dense-note".into(),expected:c.document("dense-note").unwrap().version,holder:Holder::Session(t.clone())}};
+        let op=format!("dense-pin-{i}");let before=c.document("dense-note").ok();let count=c.backend.total_cas;let allowance=c.capacity.remaining().unwrap();
+        match c.execute(&req(&op,action)) {
+            Ok(_) => admitted.push(t),
+            Err(Error::Capacity) => {
+                assert!(i>0);assert_eq!(c.document("dense-note").ok(),before);assert_eq!(c.intent(&op),Err(Error::NotFound));
+                assert_eq!(count,c.backend.total_cas);assert_eq!(allowance,c.capacity.remaining().unwrap());refused=true;break;
+            }
+            Err(e) => panic!("dense native admission: {e:?}"),
+        }
+    }
+    assert!(refused && admitted.len()>1);
+    let witness="\0".repeat(200);
+    for (i,t) in admitted.iter().enumerate().take(admitted.len()-1) {
+        let expected=c.holder(t).unwrap().version;
+        c.execute(&req(&format!("dense-close-{i}"),Action::HolderClose{token:t.clone(),expected,closure_ref:witness.clone()})).unwrap();
+    }
+    let expected=c.document("dense-note").unwrap().version;
+    assert!(!c.execute(&req("dense-partial",Action::Reconcile{doc_id:"dense-note".into(),expected})).unwrap().sealed);
+    let partial=c.document("dense-note").unwrap();assert_eq!(partial.record.value.body_bytes,Some(vec![255;MAX_BODY]));
+    assert!(partial.record.value.pins.iter().take(admitted.len()-1).all(|p|p.closure_ref.as_deref()==Some(witness.as_str())));
+    let partial_bytes=serde_json::to_vec(&partial.record).unwrap().len();assert!(partial_bytes<=MAX_RECORD);
+    let mut metadata=partial.record.clone();metadata.value.body_bytes=None;
+    let metadata_bytes=serde_json::to_vec(&metadata).unwrap().len();assert!(metadata_bytes<=MAX_METADATA);
+    let allowance=c.capacity.clone();drop(c);server1.child.kill().unwrap();server1.child.wait().unwrap();drop(server1);
+    let mut server2=server(&root,&pipe,2);let next=connect(&pipe);let epoch2=next.backend.client.negotiated().epoch;assert_ne!(epoch1,epoch2);
+    let mut c=Core::new(next.backend,allowance,&contract_digest()).unwrap();assert_eq!(c.document("dense-note").unwrap(),partial);
+    let last=admitted.last().unwrap();let expected=c.holder(last).unwrap().version;
+    c.execute(&req("dense-final-holder-close",Action::HolderClose{token:last.clone(),expected,closure_ref:witness.clone()})).unwrap();
+    let expected=c.document("dense-note").unwrap().version;
+    assert!(c.execute(&req(&"\0".repeat(200),Action::Reconcile{doc_id:"dense-note".into(),expected})).unwrap().sealed);
+    let sealed=c.document("dense-note").unwrap();assert!(sealed.record.value.body_bytes.is_none());
+    assert!(sealed.record.value.pins.iter().all(|p|p.closure_ref.as_deref()==Some(witness.as_str())));
+    let sealed_bytes=serde_json::to_vec(&sealed.record).unwrap().len();assert!(sealed_bytes<=MAX_METADATA);
+    drop(c);server2.child.kill().unwrap();server2.child.wait().unwrap();drop(server2);
+    let _server3=server(&root,&pipe,3);let mut final_reader=connect(&pipe);let epoch3=final_reader.backend.client.negotiated().epoch;assert_ne!(epoch2,epoch3);
+    assert_eq!(final_reader.document("dense-note").unwrap(),sealed);
+    let report=serde_json::json!({"admitted_pins":admitted.len(),"unsafe_growth_refused_without_document_intent_cas_or_allowance_change":true,
+        "partial_record_bytes":partial_bytes,"partial_metadata_bytes":metadata_bytes,"sealed_record_bytes":sealed_bytes,
+        "partial_body_retained":true,"exact_200_nul_closure_references_retained":true,"maximal_200_byte_operation_id":true,
+        "partial_restart_readback":true,"seal_restart_readback":true,"epochs":[epoch1,epoch2,epoch3],
+        "server_binary_sha256":std::env::var("SCRATCH_TEST_SERVER_SHA256").unwrap(),"contract_sha256":contract_digest(),"installed_acceptance":false});
+    fs::write(root.join("receiving.json"),serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    println!("{}",serde_json::to_string(&report).unwrap());println!("dense receiving evidence: {}",root.display());
 }

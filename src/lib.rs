@@ -13,6 +13,7 @@ pub const MAX_BODY: usize = 65536;
 pub const MAX_PINS: usize = 128;
 pub const MAX_RECORD: usize = 1048576;
 pub const MAX_METADATA: usize = 262144;
+const MAX_ID_BYTES: usize = 200;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +51,7 @@ fn json<T: Serialize>(v: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(|_| Error::Corrupt)
 }
 fn identifier(s: &str) -> Result<()> {
-    if s.is_empty() || s.len() > 200 {
+    if s.is_empty() || s.len() > MAX_ID_BYTES {
         Err(Error::Invalid(
             "ID/claim/reference must contain 1..200 UTF-8 bytes".into(),
         ))
@@ -340,14 +341,14 @@ impl<B: Backend> Core<B> {
         phase: &str,
         closure: bool,
     ) -> Result<u64> {
-        let bytes = Self::encoded(kind, old, &value, req)?;
+        let bytes = Self::encoded(kind, old, &value, req, !closure)?;
         self.capacity.charge(bytes.len(), old.is_none(), closure)?;
         // Phase identities are deterministic, stable across reconnect/epoch/dedup expiry.
         let op = digest(&json(&(&req.op_id, phase))?);
         self.backend
             .cas(k, old.map_or(0, |o| o.version), &bytes, &op)
     }
-    fn encoded<T: Serialize>(kind: &str, old: Option<&Snapshot<T>>, value: &T, req: &Request) -> Result<Vec<u8>> {
+    fn encoded<T: Serialize>(kind: &str, old: Option<&Snapshot<T>>, value: &T, req: &Request, reserve_closure: bool) -> Result<Vec<u8>> {
         let revision = old.map_or(Ok(1), |o| o.record.revision.checked_add(1).ok_or(Error::Capacity))?;
         let record = Record {
             protocol: PROTOCOL.into(),
@@ -361,13 +362,39 @@ impl<B: Backend> Core<B> {
         if bytes.len() > MAX_RECORD {
             return Err(Error::Capacity);
         }
-        let mut metadata = serde_json::to_value(&record).map_err(|_| Error::Corrupt)?;
+        let current = serde_json::to_value(&record).map_err(|_| Error::Corrupt)?;
+        Self::check_encoded_bounds(kind, &current)?;
+        if !reserve_closure { return Ok(bytes); }
+        // Reserve representation space, not resident bytes: every legal closure
+        // reference and operation ID can contain 200 six-byte JSON escapes.
+        // Actual values/evidence remain unchanged; this template is never stored.
+        let mut closed = current;
+        let widest = serde_json::Value::String("\0".repeat(MAX_ID_BYTES));
+        closed["last_op_id"] = widest.clone();
+        closed["revision"] = serde_json::Value::from(u64::MAX);
+        match kind {
+            "document" => {
+                closed["value"]["body_revision"] = serde_json::Value::from(u64::MAX);
+                for p in closed["value"]["pins"].as_array_mut().ok_or(Error::Corrupt)? {
+                    if p["closure_ref"].is_null() { p["closure_ref"] = widest.clone(); }
+                }
+            }
+            "holder" | "alias" => closed["value"]["closure_ref"] = widest,
+            "pin_intent" => (),
+            _ => return Err(Error::Incompatible),
+        }
+        Self::check_encoded_bounds(kind, &closed)?;
+        Ok(bytes)
+    }
+    fn check_encoded_bounds(kind: &str, value: &serde_json::Value) -> Result<()> {
+        if json(value)?.len() > MAX_RECORD { return Err(Error::Capacity); }
+        let mut metadata = value.clone();
         if kind == "document" { metadata["value"]["body_bytes"] = serde_json::Value::Null; }
         if kind == "pin_intent" && metadata["value"]["request"]["action"]["operation"] == "create" {
             metadata["value"]["request"]["action"]["body_bytes"] = serde_json::Value::Null;
         }
         if json(&metadata)?.len() > MAX_METADATA { return Err(Error::Capacity); }
-        Ok(bytes)
+        Ok(())
     }
     fn replay<T>(&self, s: &Snapshot<T>, req: &Request) -> Result<bool> {
         if s.record.last_op_id != req.op_id {
@@ -860,10 +887,10 @@ impl<B: Backend> Core<B> {
                 });
             }
             // Pure deterministic admission precedes every fresh intent or allowance charge.
-            Self::encoded("document", existing.as_ref(), &v, req)?;
+            Self::encoded("document", existing.as_ref(), &v, req, true)?;
             if intent.is_none() {
                 let pending = Intent { request: req.clone(), completed: false };
-                Self::encoded("pin_intent", None, &pending, req)?;
+                Self::encoded("pin_intent", None, &pending, req, true)?;
                 let n = self.put(&ik, "pin_intent", None, pending, req, "intent-create", false)?;
                 intent = self.load(&ik, "pin_intent")?;
                 if intent.as_ref().map(|i| i.version) != Some(n) {

@@ -3,7 +3,6 @@ name = "membus-scratchpads"
 version = "0.1.0"
 edition = "2021"
 description = "Exact-ID held documents and explicit closure over the shared membus client"
-license = "MIT"
 
 [dependencies]
 membus = { git = "https://github.com/nestharus/membus", rev = "6ddda67ad9558282b2c76a14181acf24ed42fdee" }

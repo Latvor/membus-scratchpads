@@ -1,21 +1,67 @@
 //! Physical receiving controls. Only unique fixture pipe/state and explicitly named files.
 #![cfg(windows)]
 use membus::{
-    client::{Client, Options},
+    client::{Client, Options, Transport},
     pipe_io::Pipe,
 };
 use membus_scratchpads::{resident::Resident, *};
 use std::{
     fs,
-    os::windows::process::CommandExt,
+    io::{self, Read, Write},
+    os::windows::{process::CommandExt, fs::OpenOptionsExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Barrier},
+    sync::{Arc, Barrier, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct Server {
     child: Child,
+}
+
+// Fault injection consumes the real resident response prefix then hides it from
+// the shared SDK. No frame parser or substitute server is implemented here.
+struct DropReply {
+    pipe: Pipe,
+    armed: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+impl Read for DropReply {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.pipe.read(bytes)?;
+        if n > 0 && self.armed.swap(false, Ordering::SeqCst) {
+            self.dropped.store(true, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected lost real reply prefix"));
+        }
+        Ok(n)
+    }
+}
+impl Write for DropReply {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> { self.pipe.write(b) }
+    fn flush(&mut self) -> io::Result<()> { self.pipe.flush() }
+}
+impl Transport for DropReply {
+    fn deadline(&mut self, until: Instant) -> io::Result<()> { self.pipe.set_deadline(until) }
+}
+struct CutDocumentReply {
+    inner: Resident<DropReply>, armed: Arc<AtomicBool>, cut_once: bool,
+}
+impl Backend for CutDocumentReply {
+    fn get(&mut self, key: &str) -> Result<Option<(u64, Vec<u8>)>> { self.inner.get(key) }
+    fn cas(&mut self, key: &str, expected: u64, bytes: &[u8], op: &str) -> Result<u64> {
+        if key == document_key("uncertain-note")? && self.cut_once {
+            self.cut_once = false; self.armed.store(true, Ordering::SeqCst);
+        }
+        self.inner.cas(key, expected, bytes, op)
+    }
+}
+struct CountDocumentCas<B> { inner: B, document_cas: usize }
+impl<B: Backend> Backend for CountDocumentCas<B> {
+    fn get(&mut self, key: &str) -> Result<Option<(u64, Vec<u8>)>> { self.inner.get(key) }
+    fn cas(&mut self, key: &str, expected: u64, bytes: &[u8], op: &str) -> Result<u64> {
+        if key == document_key("uncertain-note")? { self.document_cas += 1; }
+        self.inner.cas(key, expected, bytes, op)
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -28,6 +74,8 @@ impl Drop for Server {
 fn server(root: &std::path::Path, pipe: &str, generation: u8) -> Server {
     let bin = std::env::var_os("SCRATCH_TEST_SERVER")
         .expect("set SCRATCH_TEST_SERVER to the frozen SDK resident executable");
+    let actual_hash = digest(&fs::read(&bin).unwrap());
+    assert_eq!(actual_hash, std::env::var("SCRATCH_TEST_SERVER_SHA256").expect("set the independently recorded build digest"));
     let child = Command::new(bin)
         .arg(root.join("state"))
         .args([
@@ -200,6 +248,14 @@ fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
     ))
     .unwrap();
     assert!(c.alias(&alias).unwrap().record.value.closure_ref.is_none());
+    let extra = Token::new("receiver-C", "g1");
+    let extra_v = c.execute(&req("register-extra", Action::HolderRegister { token: extra.clone(), registration_ref: "owned extra holder".into() })).unwrap().version;
+    c.execute(&req("bind-after-A-close", Action::AliasBind { token: alias.clone(), expected: alias_v, session: extra.clone() })).unwrap();
+    let late = Token::new("late-bind-control", "g1");
+    let late_v = c.execute(&req("late-bind-alias", Action::AliasCreate { token: late.clone(), bound_sessions: vec![extra.clone()] })).unwrap().version;
+    c.execute(&req("close-extra", Action::HolderClose { token: extra, expected: extra_v, closure_ref: "owner retirement C".into() })).unwrap();
+    assert_eq!(c.execute(&req("refuse-late-bind", Action::AliasBind { token: late.clone(), expected: late_v, session: b.clone() })), Err(Error::HolderClosed));
+    assert_eq!(c.alias(&late).unwrap().version, late_v);
     let cur = c.document("receiver-note").unwrap().version;
     assert!(
         !c.execute(&req(
@@ -212,7 +268,7 @@ fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
         .unwrap()
         .sealed
     );
-    // A second actual connection pins an open holder while closure reconciliation races it.
+    // Independent connections race pin against body update at one expected revision.
     let next = c.document("receiver-note").unwrap().version;
     let barrier = Arc::new(Barrier::new(3));
     let mut joins = Vec::new();
@@ -245,7 +301,17 @@ fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
     assert!(outcomes
         .iter()
         .any(|o| matches!(o, Err(Error::Conflict | Error::PendingConflict))));
+    let raced = c.document("receiver-note").unwrap();
+    if outcomes[1].is_ok() {
+        assert_eq!(raced.record.value.body_bytes, Some(b"concurrent update".to_vec()));
+        assert_eq!(raced.record.value.body_revision, 2);
+    }
+    // Exercise and discriminate successful replacement even when the pin wins the race.
+    let replacement = b"independent exact replacement before restart".to_vec();
+    c.execute(&req("guaranteed-update", Action::Update { doc_id: "receiver-note".into(), expected: raced.version, body_bytes: replacement.clone() })).unwrap();
     let before_restart = c.document("receiver-note").unwrap();
+    assert_eq!(before_restart.record.value.body_bytes, Some(replacement));
+    assert_eq!(before_restart.record.value.body_revision, raced.record.value.body_revision + 1);
     drop(c);
     s.child.kill().unwrap();
     s.child.wait().unwrap();
@@ -289,6 +355,9 @@ fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
     let final_read = cli(&pipe, &root, &["status", "receiver-note"], false);
     assert_eq!(final_read["record"]["value"]["sealed"], true);
     assert!(final_read["record"]["value"]["body_bytes"].is_null());
+    let retained = c.intent("receive-note").unwrap();
+    let Action::Create { body_bytes: retained_body, .. } = retained.record.value.request.action else { panic!("wrong create intent") };
+    assert_eq!(retained_body, original);
     assert_eq!(fs::read(&note).unwrap(), original); // No automatic source-file retirement.
                                                     // A real final-holder seal races a new pin on independent resident connections.
     let ctoken = Token::new("race-C", "g1");
@@ -372,6 +441,11 @@ fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
         "contract_sha256":contract_digest(),"epoch_before":epoch,"epoch_after":new_epoch,
         "receiver":"scratch CLI process and independently connected Rust API",
         "source_note_sha256":source_hash,"source_note_unchanged":true,
+        "server_binary_sha256":std::env::var("SCRATCH_TEST_SERVER_SHA256").unwrap(),
+        "post_seal_original_body_retained_in_completed_intent":true,
+        "successful_update_exact_bytes_and_revision_checked":true,
+        "alias_bind_after_A_closed_B_open_succeeded":true,
+        "alias_late_bind_after_all_previous_closed_refused_without_alias_change":true,
         "created_version":dv,"pre_restart_version":before_restart.version,
         "sealed_version":final_read["version"],"actual_race":format!("{outcomes:?}"),
         "actual_final_holder_pin_seal_race":format!("{seal_outcomes:?}"),
@@ -383,4 +457,55 @@ fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
     .unwrap();
     println!("{}", serde_json::to_string(&report).unwrap());
     println!("receiving evidence: {}", root.display());
+}
+
+#[test]
+fn physical_sdk_lost_reply_incomplete_intent_recovers_across_resident_epoch_without_document_resend() {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("var").join(format!("uncertain-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let pipe = format!(r"\\.\pipe\scratch-uncertain-{}-{stamp}", std::process::id());
+    let mut s = server(&root, &pipe, 1);
+    let armed = Arc::new(AtomicBool::new(false)); let dropped = Arc::new(AtomicBool::new(false));
+    let until = Instant::now() + Duration::from_secs(5);
+    let file = loop {
+        match fs::OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(0x40000000).open(&pipe) {
+            Ok(file) => break file,
+            Err(e) if matches!(e.raw_os_error(), Some(2 | 231)) && Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("owned fixture pipe open: {e}"),
+        }
+    };
+    let transport = DropReply { pipe: Pipe::new(file, 5000), armed: armed.clone(), dropped: dropped.clone() };
+    let client = Client::handshake(transport, Options::new("uncertain-receiver", 2*1048576), Instant::now() + Duration::from_secs(5)).unwrap();
+    let old_epoch = client.negotiated().epoch;
+    let mut c = Core::new(CutDocumentReply { inner: Resident::new(client, Duration::from_secs(5)), armed, cut_once: true }, Capacity::owned_pilot(8*1048576,8*1048576,64), &contract_digest()).unwrap();
+    let token = Token::new("uncertain-holder", "g1");
+    c.execute(&req("uncertain-register", Action::HolderRegister { token: token.clone(), registration_ref: "owned explicit holder".into() })).unwrap();
+    let request = req("uncertain-create", Action::Create { doc_id: "uncertain-note".into(), holder: Holder::Session(token), body_bytes: vec![0,1,128,255] });
+    assert!(matches!(c.execute(&request), Err(Error::Uncertain(_))));
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(!c.backend.inner.client.is_usable());
+    drop(c);
+    let mut check = connect(&pipe);
+    let applied = check.document("uncertain-note").unwrap();
+    assert_eq!(applied.record.value.body_bytes, Some(vec![0,1,128,255]));
+    assert!(!check.intent("uncertain-create").unwrap().record.value.completed);
+    drop(check);
+    s.child.kill().unwrap(); s.child.wait().unwrap(); drop(s);
+    let _s2 = server(&root, &pipe, 2);
+    let c = connect(&pipe); let new_epoch = c.backend.client.negotiated().epoch;
+    assert_ne!(old_epoch, new_epoch);
+    let mut recovered = Core::new(CountDocumentCas { inner: c.backend, document_cas: 0 }, c.capacity, &contract_digest()).unwrap();
+    assert_eq!(recovered.execute(&request).unwrap().version, applied.version);
+    assert_eq!(recovered.document("uncertain-note").unwrap(), applied);
+    assert!(recovered.intent("uncertain-create").unwrap().record.value.completed);
+    assert_eq!(recovered.backend.document_cas, 0);
+    assert_eq!(recovered.execute(&request).unwrap().version, applied.version);
+    assert_eq!(recovered.backend.document_cas, 0);
+    let report = serde_json::json!({"injection":"consumed real reply prefix then returned timeout to shared SDK", "old_connection_unusable":true,
+        "old_epoch":old_epoch,"new_epoch":new_epoch,"document_version":applied.version,"body_revision":applied.record.value.body_revision,
+        "incomplete_intent_before_restart":true,"completed_after_recovery":true,"recovery_document_cas_calls":recovered.backend.document_cas,
+        "server_binary_sha256":std::env::var("SCRATCH_TEST_SERVER_SHA256").unwrap(),"contract_sha256":contract_digest(),"elapsed_dedup_expiry_test":false});
+    fs::write(root.join("receiving.json"),serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    println!("{}",serde_json::to_string(&report).unwrap()); println!("uncertain receiving evidence: {}",root.display());
 }

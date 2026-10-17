@@ -274,6 +274,11 @@ impl Capacity {
             keys: new_keys,
         })))
     }
+    /// Remaining local growth bytes, closure bytes and new keys. No resident guarantee.
+    pub fn remaining(&self) -> Result<(u64, u64, u64)> {
+        let a = self.0.lock().map_err(|_| Error::Capacity)?;
+        Ok((a.growth, a.closure, a.keys))
+    }
     fn charge(&self, bytes: usize, new_key: bool, closure: bool) -> Result<()> {
         let mut a = self.0.lock().map_err(|_| Error::Capacity)?;
         // Includes the body-sized rewrite plus conservative KV framing/key allowance.
@@ -335,9 +340,15 @@ impl<B: Backend> Core<B> {
         phase: &str,
         closure: bool,
     ) -> Result<u64> {
-        let revision = old.map_or(Ok(1), |o| {
-            o.record.revision.checked_add(1).ok_or(Error::Capacity)
-        })?;
+        let bytes = Self::encoded(kind, old, &value, req)?;
+        self.capacity.charge(bytes.len(), old.is_none(), closure)?;
+        // Phase identities are deterministic, stable across reconnect/epoch/dedup expiry.
+        let op = digest(&json(&(&req.op_id, phase))?);
+        self.backend
+            .cas(k, old.map_or(0, |o| o.version), &bytes, &op)
+    }
+    fn encoded<T: Serialize>(kind: &str, old: Option<&Snapshot<T>>, value: &T, req: &Request) -> Result<Vec<u8>> {
+        let revision = old.map_or(Ok(1), |o| o.record.revision.checked_add(1).ok_or(Error::Capacity))?;
         let record = Record {
             protocol: PROTOCOL.into(),
             record_kind: kind.into(),
@@ -350,11 +361,13 @@ impl<B: Backend> Core<B> {
         if bytes.len() > MAX_RECORD {
             return Err(Error::Capacity);
         }
-        self.capacity.charge(bytes.len(), old.is_none(), closure)?;
-        // Phase identities are deterministic, stable across reconnect/epoch/dedup expiry.
-        let op = digest(&json(&(&req.op_id, phase))?);
-        self.backend
-            .cas(k, old.map_or(0, |o| o.version), &bytes, &op)
+        let mut metadata = serde_json::to_value(&record).map_err(|_| Error::Corrupt)?;
+        if kind == "document" { metadata["value"]["body_bytes"] = serde_json::Value::Null; }
+        if kind == "pin_intent" && metadata["value"]["request"]["action"]["operation"] == "create" {
+            metadata["value"]["request"]["action"]["body_bytes"] = serde_json::Value::Null;
+        }
+        if json(&metadata)?.len() > MAX_METADATA { return Err(Error::Capacity); }
+        Ok(bytes)
     }
     fn replay<T>(&self, s: &Snapshot<T>, req: &Request) -> Result<bool> {
         if s.record.last_op_id != req.op_id {
@@ -544,12 +557,14 @@ impl<B: Backend> Core<B> {
                     return Err(Error::Unauthorized);
                 }
                 if self.replay(&s, req)? {
-                    return self.alias_postcheck(s.version, &s.record.value);
+                    return self.binding_postcheck(token, session);
                 }
                 Self::expect(s.version, *expected)?;
                 if s.record.value.closure_ref.is_some() {
                     return Err(Error::HolderClosed);
                 }
+                // An unreconciled marker is not authority to extend a finished generation.
+                self.alias_has_open_member(&s.record.value)?;
                 self.require_open(&Holder::Session(session.clone()))?;
                 let mut v = s.record.value.clone();
                 if v.bound_sessions.contains(session) {
@@ -569,7 +584,8 @@ impl<B: Backend> Core<B> {
                     "alias",
                     false,
                 )?;
-                self.alias_postcheck(n, &v)
+                let _ = n;
+                self.binding_postcheck(token, session)
             }
             Action::AliasClose {
                 token,
@@ -739,6 +755,35 @@ impl<B: Backend> Core<B> {
         }
         Ok(Self::outcome(version, false))
     }
+    fn alias_has_open_member(&mut self, alias: &Alias) -> Result<()> {
+        let mut unknown = false;
+        for t in &alias.bound_sessions {
+            match self.state(&Holder::Session(t.clone())) {
+                Ok((_, None)) => return Ok(()),
+                Ok((_, Some(_))) => (),
+                Err(Error::UnknownHolder) => unknown = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(if unknown { Error::UnknownHolder } else { Error::HolderClosed })
+    }
+    fn binding_postcheck(&mut self, token: &Token, session: &Token) -> Result<Outcome> {
+        let checked = (|| {
+            let current = self.alias(token)?;
+            if current.record.value.closure_ref.is_some() { return Err(Error::HolderClosed); }
+            if !current.record.value.bound_sessions.contains(session) { return Err(Error::ReconciliationRequired); }
+            match self.require_open(&Holder::Session(session.clone())) {
+                Ok(()) => Ok(Self::outcome(current.version, false)),
+                Err(Error::HolderClosed) => Err(Error::CreationUncertainClosed),
+                Err(e) => Err(e),
+            }
+        })();
+        match checked {
+            Ok(v) => Ok(v),
+            Err(e @ (Error::HolderClosed | Error::CreationUncertainClosed | Error::ReconciliationRequired)) => Err(e),
+            Err(e) => Err(Error::Uncertain(format!("binding committed; exact-token postcheck unresolved: {e}"))),
+        }
+    }
     fn pin(
         &mut self,
         req: &Request,
@@ -782,17 +827,6 @@ impl<B: Backend> Core<B> {
             if intent.as_ref().is_some_and(|i| i.record.value.completed) {
                 return Err(Error::ReconciliationRequired);
             }
-            if intent.is_none() {
-                let v = Intent {
-                    request: req.clone(),
-                    completed: false,
-                };
-                let n = self.put(&ik, "pin_intent", None, v, req, "intent-create", false)?;
-                intent = self.load(&ik, "pin_intent")?;
-                if intent.as_ref().map(|i| i.version) != Some(n) {
-                    return Err(Error::ReconciliationRequired);
-                }
-            }
             let mut v = match &existing {
                 Some(s) => s.record.value.clone(),
                 None => Document {
@@ -825,10 +859,16 @@ impl<B: Backend> Core<B> {
                     payload_digest: hash.clone(),
                 });
             }
-            let mut metadata = v.clone();
-            metadata.body_bytes = None;
-            if json(&metadata)?.len() > MAX_METADATA {
-                return Err(Error::Capacity);
+            // Pure deterministic admission precedes every fresh intent or allowance charge.
+            Self::encoded("document", existing.as_ref(), &v, req)?;
+            if intent.is_none() {
+                let pending = Intent { request: req.clone(), completed: false };
+                Self::encoded("pin_intent", None, &pending, req)?;
+                let n = self.put(&ik, "pin_intent", None, pending, req, "intent-create", false)?;
+                intent = self.load(&ik, "pin_intent")?;
+                if intent.as_ref().map(|i| i.version) != Some(n) {
+                    return Err(Error::ReconciliationRequired);
+                }
             }
             self.put(
                 &dk,

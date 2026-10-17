@@ -12,6 +12,10 @@ reconciliation. All mutations use flush CAS through the shared Rust client,
 pinned to `6ddda67ad9558282b2c76a14181acf24ed42fdee`. No resident store is opened
 inside the caller. Existing native folders remain owner artifacts.
 
+Sealing clears the document's body field. Its completed create intent retains the
+original request and original body as a current, queryable recovery record. A
+create/seal cycle therefore retains body-bearing state beyond historical logs.
+
 See [the owning design](docs/PLAN.md), [frozen extraction](docs/CORE-CONTRACT.json),
 [source and receiving results](docs/SOURCE-RECEIVING.md), and
 [operating limits](docs/CORE-USAGE.md). The protocol extraction's exact SHA-256 is
@@ -39,6 +43,7 @@ Run deterministic controls with `cargo test --offline --locked --test core`.
 Physical receiving controls need the frozen SDK's resident executable: build it
 with `cargo build --offline --locked -p membus --bin membus`, set
 `SCRATCH_TEST_SERVER` to the resulting executable, then run
+with `SCRATCH_TEST_SERVER_SHA256` set to its independently recorded SHA-256:
 `cargo test --offline --locked --test resident -- --nocapture`. Only fresh owned
 pipe/state is used; each fixture stops and waits for its own resident. Fixture
 state, explicit source note and receiving JSON are retained under ignored `var/`.

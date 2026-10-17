@@ -43,6 +43,25 @@ closure only after every exact bound token has a durable close witness. It retai
 bound tokens and a digest reference to their closure witnesses. Permanent holder
 records supply those actual references. Explicit final unbind closes the alias.
 
+Binding to an existing alias requires a verified open member of its prior bound
+set. An unreconciled alias marker cannot extend a generation whose prior members
+all durably closed. Unknown prior membership refuses admission while retaining
+the existing alias. After a binding CAS, only the newly bound member needs a live
+postcheck: an older closed A does not invalidate open B and newly bound C. A close
+overlapping bind can follow the prior-member validation; whole-alias CAS still
+prevents binding through a persisted alias seal. A newly bound member closing at
+postcheck returns closure uncertainty with its committed membership retained.
+
+Seal clears only `Document.body_bytes`. The completed create intent retains the
+full original request, including its original body, and `scratch intent OP_ID`
+can read it after seal. Updates do not replace that original intent body. This is
+current body-bearing storage, separately from historical log chunks; there is no
+intent deletion, redaction or namespace retirement operation in this core.
+
+Pin admission checks openness, not document-owner or holder-owner consent. A
+cooperative caller can introduce another open hold or re-pin a globally open
+holder after its document-specific unpin. No stronger admission policy is implied.
+
 The source provides cooperative owner equality for holder close, alias changes,
 document body update and holder unpin. No delegation or foreign alias namespace
 is implemented. Raw same-user KV access can violate cooperative conventions.
@@ -60,6 +79,14 @@ Pilot-wide document/owner/alias/intent counts, namespace retention assurance and
 the proposed 256 MiB/100k-key reserve remain store-owner integration work. The
 per-record 64 KiB body, 128 pins, 256 KiB metadata and 1 MiB envelope limits are
 enforced by this source. Broader fanout/capacity qualification remains open.
+
+Deterministic pin/metadata/record overflow is checked before publishing a fresh
+intent or charging allowance. Backend conflicts, later admission failure and
+transport uncertainty are separate: already admitted attempts retain their
+conservative charges and known reconciliation evidence. Capacity planning must
+count original bodies in completed create intents and their completion rewrites,
+as well as current documents, pins and permanent seals; live-document count alone
+does not represent cumulative resident or log demand.
 
 CLI mutations require `--caller`, `--op-id`, explicit capacity arguments and
 `--expected` for existing records. For example, after registering a holder:

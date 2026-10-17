@@ -16,6 +16,20 @@ struct Memory {
     fail_after_doc: bool,
     fail_postcheck: bool,
     close_after_doc: Option<Token>,
+    close_before_alias: Option<Token>,
+    close_after_alias: Option<Token>,
+    fail_after_alias: bool,
+}
+fn close_fixture_token(s: &mut State, token: Token) {
+    let hk = s.map.iter().find_map(|(k, (_, b))| {
+        if !k.starts_with("holder/") { return None; }
+        let r: Record<SessionHolder> = serde_json::from_slice(b).unwrap();
+        (r.value.token == token).then_some(k.clone())
+    }).unwrap();
+    let mut r: Record<SessionHolder> = serde_json::from_slice(&s.map[&hk].1).unwrap();
+    r.value.closure_ref = Some("located-owner-retirement".into()); r.revision += 1;
+    s.next += 1; let n = s.next;
+    s.map.insert(hk, (n, serde_json::to_vec(&r).unwrap()));
 }
 impl Backend for Memory {
     fn get(&mut self, k: &str) -> Result<Option<(u64, Vec<u8>)>> {
@@ -36,6 +50,9 @@ impl Backend for Memory {
     }
     fn cas(&mut self, k: &str, expected: u64, bytes: &[u8], _op: &str) -> Result<u64> {
         let mut s = self.state.lock().unwrap();
+        if k.starts_with("alias/") {
+            if let Some(t) = self.close_before_alias.take() { close_fixture_token(&mut s, t); }
+        }
         if s.map.get(k).map_or(0, |v| v.0) != expected {
             return Err(Error::Conflict);
         }
@@ -43,6 +60,10 @@ impl Backend for Memory {
         let n = s.next;
         s.writes += 1;
         s.map.insert(k.into(), (n, bytes.to_vec()));
+        if k.starts_with("alias/") {
+            if let Some(t) = self.close_after_alias.take() { close_fixture_token(&mut s, t); }
+            if self.fail_after_alias { self.fail_after_alias = false; return Err(Error::Uncertain("alias committed reply lost".into())); }
+        }
         if k.starts_with("doc/") {
             if let Some(t) = self.close_after_doc.take() {
                 let hk = s
@@ -556,4 +577,128 @@ fn malformed_boundaries_and_contract_mismatch_refuse_before_write() {
     )
     .is_err());
     assert_eq!(writes, c.backend.state.lock().unwrap().writes);
+}
+
+#[test]
+fn alias_binding_checks_prior_lifetime_and_only_the_new_binding_after_commit() {
+    let mut c = core(Memory::default());
+    let a = Token::new("A", "1"); let b = Token::new("B", "1"); let fresh = Token::new("C", "1");
+    for t in [&a, &b, &fresh] { register(&mut c, t, "owner"); }
+    let alias = Token::new("share", "1");
+    let v = c.execute(&req("alias-AB", "scope", Action::AliasCreate { token: alias.clone(), bound_sessions: vec![a.clone(), b.clone()] })).unwrap().version;
+    close(&mut c, &a, "owner");
+    let bind = req("bind-C", "scope", Action::AliasBind { token: alias.clone(), expected: v, session: fresh.clone() });
+    let committed = c.execute(&bind).unwrap();
+    assert_eq!(c.execute(&bind).unwrap(), committed); // Closed A is not uncertainty about C.
+    assert!(c.alias(&alias).unwrap().record.value.bound_sessions.contains(&fresh));
+
+    let late = Token::new("late", "1");
+    let av = c.execute(&req("late-alias", "scope", Action::AliasCreate { token: late.clone(), bound_sessions: vec![b.clone()] })).unwrap().version;
+    close(&mut c, &b, "owner");
+    let before = c.backend.state.lock().unwrap().writes;
+    assert_eq!(c.execute(&req("too-late", "scope", Action::AliasBind { token: late.clone(), expected: av, session: fresh.clone() })), Err(Error::HolderClosed));
+    assert_eq!(before, c.backend.state.lock().unwrap().writes);
+    let closed = c.execute(&req("reconcile-late", "reconciler", Action::AliasReconcile { token: late.clone(), expected: av })).unwrap();
+    assert_eq!(c.execute(&req("after-reconciled-close", "scope", Action::AliasBind { token: late.clone(), expected: closed.version, session: fresh.clone() })), Err(Error::HolderClosed));
+    let next_generation = Token::new("late", "2");
+    c.execute(&req("next-generation", "scope", Action::AliasCreate { token: next_generation.clone(), bound_sessions: vec![fresh] })).unwrap();
+    assert!(c.alias(&next_generation).unwrap().record.value.closure_ref.is_none());
+}
+
+#[test]
+fn alias_overlapping_close_bind_new_member_close_and_identical_recovery() {
+    for schedule in ["last-old-closes-during-bind", "new-closes-postcommit", "lost-reply"] {
+        let mut c = core(Memory::default());
+        let old = Token::new("old", "1"); let new = Token::new("new", "1");
+        register(&mut c, &old, "owner"); register(&mut c, &new, "owner");
+        let alias = Token::new("share", "1");
+        let av = c.execute(&req("alias", "scope", Action::AliasCreate { token: alias.clone(), bound_sessions: vec![old.clone()] })).unwrap().version;
+        match schedule {
+            "last-old-closes-during-bind" => c.backend.close_before_alias = Some(old.clone()),
+            "new-closes-postcommit" => c.backend.close_after_alias = Some(new.clone()),
+            _ => c.backend.fail_after_alias = true,
+        }
+        let r = req("bind", "scope", Action::AliasBind { token: alias.clone(), expected: av, session: new.clone() });
+        let outcome = c.execute(&r);
+        if schedule == "new-closes-postcommit" {
+            assert_eq!(outcome, Err(Error::CreationUncertainClosed));
+            assert_eq!(c.execute(&r), Err(Error::CreationUncertainClosed));
+        } else if schedule == "lost-reply" {
+            assert!(matches!(outcome, Err(Error::Uncertain(_))));
+            assert!(c.execute(&r).is_ok());
+        } else {
+            // Admission saw an open old holder; its closure overlaps the binding operation.
+            assert!(outcome.is_ok());
+            assert!(c.holder(&old).unwrap().record.value.closure_ref.is_some());
+        }
+        let current = c.alias(&alias).unwrap();
+        assert!(current.record.value.bound_sessions.contains(&new));
+        assert!(current.record.value.closure_ref.is_none());
+    }
+}
+
+#[test]
+fn pin_129_refuses_without_document_intent_or_allowance_change() {
+    let mut c = core(Memory::default()); let initial = Token::new("pin-0", "1");
+    register(&mut c, &initial, "owner"); create(&mut c, "D", Holder::Session(initial));
+    for i in 1..MAX_PINS {
+        let t = Token::new(&format!("pin-{i}"), "1"); register(&mut c, &t, "owner");
+        let expected = c.document("D").unwrap().version;
+        c.execute(&req(&format!("pin-operation-{i}"), "owner", Action::Pin { doc_id: "D".into(), expected, holder: Holder::Session(t) })).unwrap();
+    }
+    let extra = Token::new("pin-129", "1"); register(&mut c, &extra, "owner");
+    let before = c.document("D").unwrap();
+    let writes = c.backend.state.lock().unwrap().writes;
+    let allowance = c.capacity.remaining().unwrap();
+    assert_eq!(c.execute(&req("overflow", "owner", Action::Pin { doc_id: "D".into(), expected: before.version, holder: Holder::Session(extra) })), Err(Error::Capacity));
+    assert_eq!(c.document("D").unwrap(), before);
+    assert_eq!(c.intent("overflow"), Err(Error::NotFound));
+    assert_eq!(writes, c.backend.state.lock().unwrap().writes);
+    assert_eq!(allowance, c.capacity.remaining().unwrap());
+}
+
+#[test]
+fn successful_update_has_exact_payload_revision_and_seal_retains_original_create_intent() {
+    let mut c = core(Memory::default()); let t = Token::new("S", "1"); register(&mut c, &t, "owner");
+    let v = create(&mut c, "D", Holder::Session(t.clone()));
+    c.execute(&req("update", "owner", Action::Update { doc_id: "D".into(), expected: v, body_bytes: vec![0,255,13,10] })).unwrap();
+    let updated = c.document("D").unwrap().record.value;
+    assert_eq!(updated.body_bytes, Some(vec![0,255,13,10])); assert_eq!(updated.body_revision, 2);
+    close(&mut c, &t, "owner"); assert!(reconcile(&mut c, "D", "seal").sealed);
+    let i = c.intent("create-D").unwrap(); assert!(i.record.value.completed);
+    let Action::Create { body_bytes, .. } = i.record.value.request.action else { panic!("wrong intent") };
+    assert_eq!(body_bytes, b"held note");
+}
+
+#[test]
+fn metadata_overflow_and_unknown_alias_admission_have_no_fresh_write() {
+    let mut c = core(Memory::default()); let t = Token::new("initial", "1");
+    register(&mut c, &t, "owner"); create(&mut c, "D", Holder::Session(t.clone()));
+    let mut refused = false;
+    for i in 1..MAX_PINS {
+        let extra = Token::new(&format!("{i:03}{}", "\0".repeat(197)), &"\0".repeat(200));
+        c.execute(&req(&format!("large-register-{i}"), "owner", Action::HolderRegister { token: extra.clone(), registration_ref: "ref".into() })).unwrap();
+        let before = c.document("D").unwrap(); let writes = c.backend.state.lock().unwrap().writes;
+        let allowance = c.capacity.remaining().unwrap(); let op = format!("metadata-pin-{i}");
+        let outcome = c.execute(&req(&op, "owner", Action::Pin { doc_id: "D".into(), expected: before.version, holder: Holder::Session(extra) }));
+        if outcome == Err(Error::Capacity) {
+            assert!(before.record.value.pins.len() < MAX_PINS);
+            assert_eq!(before, c.document("D").unwrap()); assert_eq!(c.intent(&op), Err(Error::NotFound));
+            assert_eq!(writes, c.backend.state.lock().unwrap().writes);
+            assert_eq!(allowance, c.capacity.remaining().unwrap()); refused = true; break;
+        }
+        outcome.unwrap();
+    }
+    assert!(refused, "encoded metadata bound must be exercised independently of pin count");
+    let alias = Token::new("unknown-share", "1");
+    let av = c.execute(&req("unknown-alias", "scope", Action::AliasCreate { token: alias.clone(), bound_sessions: vec![t.clone()] })).unwrap().version;
+    let missing = c.backend.state.lock().unwrap().map.iter().find_map(|(k,(_,b))| {
+        if !k.starts_with("holder/") { return None; }
+        let r: Record<SessionHolder> = serde_json::from_slice(b).unwrap(); (r.value.token == t).then_some(k.clone())
+    }).unwrap();
+    c.backend.state.lock().unwrap().map.remove(&missing);
+    let fresh = Token::new("fresh", "1"); register(&mut c, &fresh, "owner");
+    let writes = c.backend.state.lock().unwrap().writes;
+    assert_eq!(c.execute(&req("unknown-prior-members", "scope", Action::AliasBind { token: alias.clone(), expected: av, session: fresh })), Err(Error::UnknownHolder));
+    assert_eq!(c.alias(&alias).unwrap().version, av); assert_eq!(writes, c.backend.state.lock().unwrap().writes);
 }

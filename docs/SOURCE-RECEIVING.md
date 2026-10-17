@@ -40,3 +40,38 @@ reserve assurance, native folder migration/deletion, complete index rebuild,
 registry/lease/host integration, or broad scratchpad framework replacement.
 No production scratch-note implementation has been identified as superseded by
 this bounded receiver, so no source deletion is claimed.
+
+## Corrected controls
+
+The corrected candidate passes 15 deterministic controls and two physical
+receiving controls. Additional sequential and injected-overlap cases distinguish
+closed A/open B/new C binding, fully closed previous membership refusing extension,
+persisted alias seal refusing bind, newly bound member closure at postcheck,
+identical bind recovery, unknown prior membership, and old/new alias generations.
+Pin 129 and independently excessive encoded metadata refuse with unchanged
+document, intent namespace, write count and local allowance.
+
+The physical receiver now exercises closed A/open B/new C binding and late bind
+refusal, then checks an independently successful update's exact bytes and body
+revision before comparing its full snapshot across restart. A post-seal intent
+read explicitly verifies that the original create request and original body remain
+queryable. Seal clears the document field; it does not release all current body
+copies or immediately reduce storage demand to metadata.
+
+Another isolated fixture injects a lost response by consuming the real resident's
+reply prefix and returning a timeout to the shared SDK. The SDK marks its actual
+connection unusable. An independent connection observes both the applied document
+and incomplete intent before resident restart. Across epoch 1 to 2, the identical
+request completes its intent with the same document version 3 and body revision 1.
+A counting adapter records zero document CAS calls during recovery and replay.
+This is an injected physical-transport failure with real SDK/resident behavior,
+not elapsed dedup-expiry evidence. The deterministic backend separately supplies
+no operation-ID dedup assistance. No 24-hour expiry experiment was run.
+
+Both physical controls read and verify the actual server executable against the
+independently recorded build SHA-256
+`bca718205dc31f0562452866618b1cc00a51095c8cd247a8b4c3d9de3fbda568`.
+The build record associates that binary with `cargo build --offline --locked -p
+membus --bin membus`, the locked candidate and compiler identity. Raw test output,
+build record, binary digest and revised receiving JSON are retained in `var/`.
+The fixture's configured source string alone is not binary identity evidence.

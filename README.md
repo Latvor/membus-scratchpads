@@ -16,7 +16,7 @@ Sealing clears the document's body field. Its completed create intent retains th
 original request and original body as a current, queryable recovery record. A
 create/seal cycle therefore retains body-bearing state beyond historical logs.
 
-See [the owning design](docs/PLAN.md), [frozen extraction](docs/CORE-CONTRACT.json),
+See [the frozen protocol extraction](docs/CORE-CONTRACT.json),
 [source and receiving results](docs/SOURCE-RECEIVING.md), and
 [operating limits](docs/CORE-USAGE.md). The protocol extraction's exact SHA-256 is
 `3370358f428d5b8253e74ee75dfa2dc33e749d57a99292e1793a897bd5a369a2`.

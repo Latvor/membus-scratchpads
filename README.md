@@ -19,7 +19,7 @@ create/seal cycle therefore retains body-bearing state beyond historical logs.
 See [the frozen protocol extraction](docs/CORE-CONTRACT.json),
 [source and receiving results](docs/SOURCE-RECEIVING.md), and
 [operating limits](docs/CORE-USAGE.md). The protocol extraction's exact SHA-256 is
-`3370358f428d5b8253e74ee75dfa2dc33e749d57a99292e1793a897bd5a369a2`.
+`d537f9e8bed9ac4d274c0b5a63d9ab72bea5c7648d364f12fffd72939a2485a8`.
 
 Build with `cargo build --offline --locked`; run `scratch --help` for local CLI
 arguments and `scratch contract` for its exact local contract identity. The CLI

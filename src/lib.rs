@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 pub const PROTOCOL: &str = "membus.scratchpads/1";
 pub const CONTRACT: &[u8] = include_bytes!("../docs/CORE-CONTRACT.json");
 pub const CONTRACT_SHA256: &str =
-    "3370358f428d5b8253e74ee75dfa2dc33e749d57a99292e1793a897bd5a369a2";
+    "d537f9e8bed9ac4d274c0b5a63d9ab72bea5c7648d364f12fffd72939a2485a8";
 pub const MAX_BODY: usize = 65536;
 pub const MAX_PINS: usize = 128;
 pub const MAX_RECORD: usize = 1048576;

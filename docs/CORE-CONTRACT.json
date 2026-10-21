@@ -3,7 +3,7 @@
   "wire_id": "membus.scratchpads/1",
   "major": 1,
   "minor": 0,
-  "source_contract": "PLAN.md sections 3, 4, 5 and defining refinements in section 7",
+  "source_contract": "Built source: src/lib.rs (Core::new, Core::execute, typed Request/Action and record types), src/resident.rs (Resident adapter), and src/main.rs (scratch CLI, including scratch contract); interface and operating limits in docs/CORE-USAGE.md.",
   "scope": "exact-ID document, explicit session holder, scratch sharing alias, pin intent and explicit closure reconciliation",
   "encoding": "UTF-8 JSON; opaque body_bytes is an array of octets; unknown fields refuse",
   "record_envelope": ["protocol", "record_kind", "revision", "last_op_id", "payload_digest", "value"],

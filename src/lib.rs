@@ -40,6 +40,7 @@ impl std::fmt::Display for Error {
         write!(f, "{self:?}")
     }
 }
+
 impl std::error::Error for Error {}
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -104,7 +105,7 @@ impl Token {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "token", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "token", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Holder {
     Session(Token),
     Alias(Token),
@@ -1025,5 +1026,174 @@ impl<B: Backend> Core<B> {
             true,
         )?;
         Ok(Self::outcome(n, sealed))
+    }
+}
+
+#[cfg(test)]
+mod holder_json_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Memory {
+        records: BTreeMap<String, (u64, Vec<u8>)>,
+        writes: u64,
+    }
+    impl Backend for Memory {
+        fn get(&mut self, key: &str) -> Result<Option<(u64, Vec<u8>)>> {
+            Ok(self.records.get(key).cloned())
+        }
+        fn cas(&mut self, key: &str, expected: u64, bytes: &[u8], _: &str) -> Result<u64> {
+            if self.records.get(key).map_or(0, |r| r.0) != expected {
+                return Err(Error::Conflict);
+            }
+            self.writes += 1;
+            self.records.insert(key.into(), (self.writes, bytes.to_vec()));
+            Ok(self.writes)
+        }
+    }
+    fn fixture(kind: &str) -> (Core<Memory>, Request) {
+        let mut core = Core::new(
+            Memory::default(),
+            Capacity::owned_pilot(1048576, 1048576, 16),
+            CONTRACT_SHA256,
+        ).unwrap();
+        let token = Token::new("S", "1");
+        core.execute(&Request {
+            op_id: "register".into(),
+            caller: "owner".into(),
+            action: Action::HolderRegister {
+                token: token.clone(),
+                registration_ref: "registration".into(),
+            },
+        }).unwrap();
+        let holder = if kind == "session" {
+            Holder::Session(token)
+        } else {
+            let alias = Token::new("A", "1");
+            core.execute(&Request {
+                op_id: "alias".into(),
+                caller: "owner".into(),
+                action: Action::AliasCreate {
+                    token: alias.clone(),
+                    bound_sessions: vec![token],
+                },
+            }).unwrap();
+            Holder::Alias(alias)
+        };
+        (core, Request {
+            op_id: "create".into(),
+            caller: "owner".into(),
+            action: Action::Create {
+                doc_id: "note".into(),
+                holder,
+                body_bytes: vec![42],
+            },
+        })
+    }
+
+    #[test]
+    fn holder_json_preserves_supported_forms() {
+        for (kind, holder) in [
+            ("session", Holder::Session(Token::new("S", "1"))),
+            ("alias", Holder::Alias(Token::new("S", "1"))),
+        ] {
+            let canonical = format!(r#"{{"kind":"{kind}","token":{{"id":"S","generation":"1"}}}}"#);
+            assert_eq!(serde_json::to_string(&holder).unwrap(), canonical);
+            assert_eq!(serde_json::from_str::<Holder>(&canonical).unwrap(), holder);
+            let reordered = format!(r#"{{"token":{{"generation":"1","id":"S"}},"kind":"{kind}"}}"#);
+            assert_eq!(serde_json::from_str::<Holder>(&reordered).unwrap(), holder);
+        }
+    }
+
+    #[test]
+    fn holder_json_refuses_unknown_members_in_any_position() {
+        let mut accepted = Vec::new();
+        for kind in ["session", "alias"] {
+            let tag = format!(r#""kind":"{kind}""#);
+            let token = r#""token":{"id":"S","generation":"1"}"#;
+            let extra = r#""unrecognized":true"#;
+            for members in [
+                format!("{extra},{tag},{token}"),
+                format!("{tag},{extra},{token}"),
+                format!("{tag},{token},{extra}"),
+                format!("{token},{extra},{tag}"),
+            ] {
+                let input = format!("{{{members}}}");
+                let decoded = serde_json::from_str::<Holder>(&input);
+                println!("holder input={input} decoded={decoded:?}");
+                if decoded.is_ok() { accepted.push(input); }
+            }
+        }
+        assert!(accepted.is_empty(), "unknown Holder members accepted: {accepted:?}");
+    }
+
+    #[test]
+    fn holder_json_request_refuses_before_create_writes() {
+        let mut accepted = Vec::new();
+        for kind in ["session", "alias"] {
+            let (mut core, request) = fixture(kind);
+            let mut input = serde_json::to_value(&request).unwrap();
+            input["action"]["holder"]["unrecognized"] = json!(true);
+            let before_writes = core.backend.writes;
+            let before_capacity = core.capacity.remaining().unwrap();
+            let decoded = serde_json::from_slice::<Request>(&serde_json::to_vec(&input).unwrap());
+            match decoded {
+                Ok(decoded) => {
+                    assert_eq!(decoded, request);
+                    assert_eq!(digest(&json(&decoded).unwrap()), digest(&json(&request).unwrap()));
+                    core.execute(&decoded).unwrap();
+                    assert_eq!(core.document("note").unwrap().record.value.body_bytes, Some(vec![42]));
+                    assert!(core.intent("create").unwrap().record.value.completed);
+                    println!("{kind}: unsupported Create accepted with unchanged typed digest; backend writes={}", core.backend.writes - before_writes);
+                    accepted.push(kind);
+                }
+                Err(error) => println!("{kind}: Create refused at decoding: {error}"),
+            }
+            if !accepted.contains(&kind) {
+                assert_eq!(core.backend.writes, before_writes);
+                assert_eq!(core.capacity.remaining().unwrap(), before_capacity);
+                assert!(matches!(core.document("note"), Err(Error::NotFound)));
+                assert!(matches!(core.intent("create"), Err(Error::NotFound)));
+            }
+        }
+        assert!(accepted.is_empty(), "unsupported Create holders accepted: {accepted:?}");
+    }
+
+    #[test]
+    fn holder_json_stored_records_refuse_unknown_members() {
+        let mut accepted = Vec::new();
+        for kind in ["session", "alias"] {
+            let (mut core, request) = fixture(kind);
+            core.execute(&request).unwrap();
+            for (record_kind, key, pointer) in [
+                ("document", document_key("note").unwrap(), "/value/pins/0/holder"),
+                ("pin_intent", intent_key("create").unwrap(), "/value/request/action/holder"),
+            ] {
+                let (version, bytes) = core.backend.records.get(&key).unwrap().clone();
+                let mut input: Value = serde_json::from_slice(&bytes).unwrap();
+                input.pointer_mut(pointer).unwrap()["unrecognized"] = json!(true);
+                let changed = serde_json::to_vec(&input).unwrap();
+                core.backend.records.insert(key.clone(), (version, changed.clone()));
+                let before_writes = core.backend.writes;
+                let result = if record_kind == "document" {
+                    core.document("note").map(|s| serde_json::to_value(s.record).unwrap())
+                } else {
+                    core.intent("create").map(|s| serde_json::to_value(s.record).unwrap())
+                };
+                println!("{kind}/{record_kind}: load={result:?}");
+                if let Ok(reencoded) = &result {
+                    assert_eq!(reencoded, &serde_json::from_slice::<Value>(&bytes).unwrap());
+                    accepted.push(format!("{kind}/{record_kind}"));
+                } else {
+                    assert_eq!(result, Err(Error::Corrupt));
+                }
+                assert_eq!(core.backend.writes, before_writes);
+                assert_eq!(core.backend.records[&key].1, changed);
+                core.backend.records.insert(key, (version, bytes));
+            }
+        }
+        assert!(accepted.is_empty(), "unsupported stored holders accepted: {accepted:?}");
     }
 }

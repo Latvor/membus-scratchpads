@@ -876,3 +876,31 @@ fn legacy_record_keeps_actual_encodable_closure_without_retroactive_growth_promi
     }
     assert!(reconcile(&mut c,"legacy","legacy-seal").sealed);
 }
+
+#[test]
+fn cli_rejects_invalid_flags_before_connecting_pipe() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_scratch"));
+    cmd.args([
+        "get",
+        "doc1",
+        "--pipe",
+        r"\\.\pipe\membus-scratchpads-nonexistent-cli-test",
+        "--contract-digest",
+        &contract_digest(),
+        "--growth-bytes",
+        "100",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "CLI must reject foreign flags immediately without 5s pipe connect"
+    );
+}

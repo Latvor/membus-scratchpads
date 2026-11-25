@@ -406,11 +406,7 @@ impl<B: Backend> Core<B> {
         }
         Ok(true)
     }
-    pub fn document(&mut self, id: &str) -> Result<Snapshot<Document>> {
-        let s: Snapshot<Document> = self
-            .load(&document_key(id)?, "document")?
-            .ok_or(Error::NotFound)?;
-        let d = &s.record.value;
+    fn validate_document(id: &str, d: &Document) -> Result<()> {
         if d.doc_id != id
             || d.pins.is_empty()
             || d.pins.len() > MAX_PINS
@@ -419,6 +415,13 @@ impl<B: Backend> Core<B> {
         {
             return Err(Error::Corrupt);
         }
+        Ok(())
+    }
+    pub fn document(&mut self, id: &str) -> Result<Snapshot<Document>> {
+        let s: Snapshot<Document> = self
+            .load(&document_key(id)?, "document")?
+            .ok_or(Error::NotFound)?;
+        Self::validate_document(id, &s.record.value)?;
         Ok(s)
     }
     pub fn holder(&mut self, token: &Token) -> Result<Snapshot<SessionHolder>> {
@@ -498,6 +501,9 @@ impl<B: Backend> Core<B> {
                 identifier(registration_ref)?;
                 let k = token.key("holder")?;
                 if let Some(s) = self.load::<SessionHolder>(&k, "holder")? {
+                    if s.record.value.token != *token {
+                        return Err(Error::Corrupt);
+                    }
                     if self.replay(&s, req)? {
                         return Ok(Self::outcome(s.version, false));
                     }
@@ -558,6 +564,9 @@ impl<B: Backend> Core<B> {
                 let k = token.key("alias")?;
                 let prior = self.load::<Alias>(&k, "alias")?;
                 if let Some(s) = prior {
+                    if s.record.value.token != *token {
+                        return Err(Error::Corrupt);
+                    }
                     if self.replay(&s, req)? {
                         return self.alias_postcheck(s.version, &s.record.value);
                     }
@@ -834,6 +843,9 @@ impl<B: Backend> Core<B> {
             }
         }
         let existing = self.load::<Document>(&dk, "document")?;
+        if let Some(s) = &existing {
+            Self::validate_document(doc_id, &s.record.value)?;
+        }
         let applied =
             existing.as_ref().is_some_and(|s| {
                 s.record.value.pins.iter().any(|p| {
@@ -959,6 +971,9 @@ impl<B: Backend> Core<B> {
                 .find(|p| p.holder == *holder && p.op_id == req.op_id)
                 .ok_or(Error::ReconciliationRequired)?;
             if p.closure_ref.is_some() {
+                if applied && intent.as_ref().is_some_and(|i| i.record.value.completed) {
+                    return Ok(Self::outcome(s.version, false));
+                }
                 return Err(Error::HolderClosed);
             }
             let i = intent.ok_or(Error::ReconciliationRequired)?;
@@ -1195,5 +1210,163 @@ mod holder_json_tests {
             }
         }
         assert!(accepted.is_empty(), "unsupported stored holders accepted: {accepted:?}");
+    }
+
+    #[test]
+    fn pin_and_replay_refuse_corrupt_stored_records_without_charging_capacity() {
+        let (mut core, create_req) = fixture("session");
+        let s2 = Token::new("S2", "1");
+        core.execute(&Request {
+            op_id: "reg-s2".into(),
+            caller: "owner".into(),
+            action: Action::HolderRegister {
+                token: s2.clone(),
+                registration_ref: "reg2".into(),
+            },
+        })
+        .unwrap();
+        let created = core.execute(&create_req).unwrap();
+
+        // Corrupt the stored document (sealed: true with body_bytes: Some(...))
+        let dk = document_key("note").unwrap();
+        let (ver, raw) = core.backend.records.get(&dk).unwrap().clone();
+        let mut bad: Value = serde_json::from_slice(&raw).unwrap();
+        bad["value"]["sealed"] = json!(true);
+        let bad_bytes = serde_json::to_vec(&bad).unwrap();
+        core.backend.records.insert(dk.clone(), (ver, bad_bytes.clone()));
+
+        let writes_before = core.backend.writes;
+        let cap_before = core.capacity.remaining().unwrap();
+        let pin_res = core.execute(&Request {
+            op_id: "pin-corrupt".into(),
+            caller: "owner".into(),
+            action: Action::Pin {
+                doc_id: "note".into(),
+                expected: created.version,
+                holder: Holder::Session(s2.clone()),
+            },
+        });
+        assert_eq!(pin_res, Err(Error::Corrupt));
+        assert_eq!(core.backend.writes, writes_before);
+        assert_eq!(core.capacity.remaining().unwrap(), cap_before);
+        assert_eq!(core.backend.records[&dk].1, bad_bytes);
+
+        // Also check mismatched doc_id on unsealed document
+        let mut bad_id: Value = serde_json::from_slice(&raw).unwrap();
+        bad_id["value"]["doc_id"] = json!("other-doc");
+        let bad_id_bytes = serde_json::to_vec(&bad_id).unwrap();
+        core.backend.records.insert(dk.clone(), (ver, bad_id_bytes.clone()));
+        let pin_res2 = core.execute(&Request {
+            op_id: "pin-corrupt-id".into(),
+            caller: "owner".into(),
+            action: Action::Pin {
+                doc_id: "note".into(),
+                expected: created.version,
+                holder: Holder::Session(s2.clone()),
+            },
+        });
+        assert_eq!(pin_res2, Err(Error::Corrupt));
+        assert_eq!(core.backend.writes, writes_before);
+        assert_eq!(core.capacity.remaining().unwrap(), cap_before);
+
+        // Corrupt holder token mismatch on HolderRegister replay
+        let hk = s2.key("holder").unwrap();
+        let (hver, hraw) = core.backend.records.get(&hk).unwrap().clone();
+        let mut bad_holder: Value = serde_json::from_slice(&hraw).unwrap();
+        bad_holder["value"]["token"]["id"] = json!("OTHER");
+        core.backend
+            .records
+            .insert(hk.clone(), (hver, serde_json::to_vec(&bad_holder).unwrap()));
+        let hreg = core.execute(&Request {
+            op_id: "reg-s2".into(),
+            caller: "owner".into(),
+            action: Action::HolderRegister {
+                token: s2.clone(),
+                registration_ref: "reg2".into(),
+            },
+        });
+        assert_eq!(hreg, Err(Error::Corrupt));
+
+        // Corrupt alias token mismatch on AliasCreate replay
+        let (mut acore, _) = fixture("alias");
+        let atok = Token::new("A", "1");
+        let ak = atok.key("alias").unwrap();
+        let (aver, araw) = acore.backend.records.get(&ak).unwrap().clone();
+        let mut bad_alias: Value = serde_json::from_slice(&araw).unwrap();
+        bad_alias["value"]["token"]["id"] = json!("WRONG-ALIAS");
+        acore
+            .backend
+            .records
+            .insert(ak, (aver, serde_json::to_vec(&bad_alias).unwrap()));
+        let acre = acore.execute(&Request {
+            op_id: "alias".into(),
+            caller: "owner".into(),
+            action: Action::AliasCreate {
+                token: atok,
+                bound_sessions: vec![Token::new("S", "1")],
+            },
+        });
+        assert_eq!(acre, Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn replaying_completed_create_or_pin_after_explicit_unpin_is_idempotent() {
+        let (mut core, create_req) = fixture("session");
+        let s1 = Token::new("S", "1");
+        let s2 = Token::new("S2", "1");
+        core.execute(&Request {
+            op_id: "reg-s2".into(),
+            caller: "owner".into(),
+            action: Action::HolderRegister {
+                token: s2.clone(),
+                registration_ref: "reg2".into(),
+            },
+        })
+        .unwrap();
+        let created = core.execute(&create_req).unwrap();
+        let pin_req = Request {
+            op_id: "pin-s2".into(),
+            caller: "owner".into(),
+            action: Action::Pin {
+                doc_id: "note".into(),
+                expected: created.version,
+                holder: Holder::Session(s2.clone()),
+            },
+        };
+        let pinned = core.execute(&pin_req).unwrap();
+        // Open holder s2 explicitly unpins its pin (document remains open via s1)
+        let unpinned = core
+            .execute(&Request {
+                op_id: "unpin-s2".into(),
+                caller: "owner".into(),
+                action: Action::Unpin {
+                    doc_id: "note".into(),
+                    expected: pinned.version,
+                    holder: Holder::Session(s2),
+                    closure_ref: "explicit-unpin".into(),
+                },
+            })
+            .unwrap();
+        // Replaying the already-completed Pin while s2 is still open must NOT falsely return HolderClosed
+        let replayed = core.execute(&pin_req).unwrap();
+        assert_eq!(replayed.version, unpinned.version);
+        assert!(!replayed.sealed);
+
+        // Open holder s1 explicitly unpins too (not yet reconciled/sealed); replaying Create must also succeed idempotently
+        let unpinned_s1 = core
+            .execute(&Request {
+                op_id: "unpin-s1".into(),
+                caller: "owner".into(),
+                action: Action::Unpin {
+                    doc_id: "note".into(),
+                    expected: unpinned.version,
+                    holder: Holder::Session(s1),
+                    closure_ref: "explicit-unpin-s1".into(),
+                },
+            })
+            .unwrap();
+        let replayed_create = core.execute(&create_req).unwrap();
+        assert_eq!(replayed_create.version, unpinned_s1.version);
+        assert!(!replayed_create.sealed);
     }
 }

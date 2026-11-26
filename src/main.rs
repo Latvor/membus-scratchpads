@@ -1,14 +1,16 @@
-//! Local CLI. Reads only explicitly named input files and an explicit resident pipe.
-use membus_scratchpads::{resident::Resident, *};
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
+//! Local CLI. Reads only explicitly named input files and an explicit membus v2 endpoint.
+use membus_scratchpads::{
+    v2_resident::{ScratchpadsV2, MAX_BODY_V2},
+    *,
 };
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 
-const HELP: &str = "scratch contract\nscratch get|status DOC --pipe PIPE --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nscratch intent OP_ID --pipe PIPE --contract-digest SHA256\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nNo list/event-reaper/daemon/native-file effects are available.";
+const HELP: &str = "scratch contract\nscratch get|status DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch held-by --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nExplicit owner-closure witness only: no TTL auto-expiry or automatic deletion of unsealed holds.";
 
 const KNOWN_FLAGS: &[&str] = &[
     "pipe",
+    "endpoint",
     "contract-digest",
     "caller",
     "op-id",
@@ -37,18 +39,15 @@ enum Command {
     Contract,
     Help,
     Get {
-        pipe: String,
-        digest: String,
+        endpoint: membus::Endpoint,
         doc_id: String,
     },
-    Intent {
-        pipe: String,
-        digest: String,
-        op_id: String,
+    HeldBy {
+        endpoint: membus::Endpoint,
+        holder: Holder,
     },
     Mutate {
-        pipe: String,
-        digest: String,
+        endpoint: membus::Endpoint,
         capacity: Capacity,
         request: Request,
     },
@@ -101,24 +100,66 @@ fn holder(m: &BTreeMap<String, Vec<String>>) -> std::result::Result<Holder, Stri
         ),
     }
 }
+fn validate_local_pipe_name(raw: &str) -> std::result::Result<String, String> {
+    let leaf = raw.strip_prefix(r"\\.\pipe\").ok_or_else(|| {
+        format!(
+            "named pipe '{raw}' must use local device prefix '\\\\.\\pipe\\<name>' (remote UNC paths are refused)"
+        )
+    })?;
+    if leaf.is_empty() {
+        return Err("named pipe leaf name must not be empty".into());
+    }
+    if leaf.contains('/') || leaf.contains('\\') || leaf.contains("..") || leaf.contains('\0') {
+        return Err(format!(
+            "named pipe leaf '{leaf}' contains forbidden path characters"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_endpoint(m: &BTreeMap<String, Vec<String>>) -> std::result::Result<membus::Endpoint, String> {
+    match (m.get("pipe"), m.get("endpoint")) {
+        (Some(_), Some(_)) => Err("specify only one of --pipe or --endpoint".into()),
+        (Some(v), None) => {
+            if v.len() != 1 {
+                return Err("--pipe expects one value".into());
+            }
+            Ok(membus::Endpoint::NamedPipe(validate_local_pipe_name(&v[0])?))
+        }
+        (None, Some(v)) => {
+            if v.len() != 1 {
+                return Err("--endpoint expects one value".into());
+            }
+            if let Some(addr_str) = v[0].strip_prefix("tcp://") {
+                let addr: SocketAddr = addr_str
+                    .parse()
+                    .map_err(|e| format!("invalid tcp endpoint: {e}"))?;
+                Ok(membus::Endpoint::Tcp(addr))
+            } else {
+                Ok(membus::Endpoint::NamedPipe(validate_local_pipe_name(&v[0])?))
+            }
+        }
+        (None, None) => Err("missing --pipe or --endpoint".into()),
+    }
+}
 fn body(m: &BTreeMap<String, Vec<String>>) -> std::result::Result<Vec<u8>, String> {
     use std::io::Read;
     let f = std::fs::File::open(flag(m, "text-file")?).map_err(|e| e.to_string())?;
     let mut b = Vec::new();
-    f.take((MAX_BODY + 1) as u64)
+    f.take((MAX_BODY_V2 + 1) as u64)
         .read_to_end(&mut b)
         .map_err(|e| e.to_string())?;
-    if b.len() > MAX_BODY {
-        return Err("body exceeds 64KiB".into());
+    if b.len() > MAX_BODY_V2 {
+        return Err(format!("body exceeds {MAX_BODY_V2} bytes"));
     }
     Ok(b)
 }
 
 fn flag_arity(name: &str) -> Option<usize> {
     match name {
-        "pipe" | "contract-digest" | "caller" | "op-id" | "expected" | "growth-bytes"
-        | "closure-bytes" | "new-keys" | "id" | "text-file" | "registration-ref"
-        | "closure-ref" => Some(1),
+        "pipe" | "endpoint" | "contract-digest" | "caller" | "op-id" | "expected"
+        | "growth-bytes" | "closure-bytes" | "new-keys" | "id" | "text-file"
+        | "registration-ref" | "closure-ref" => Some(1),
         "holder-session" | "holder-alias" | "session" | "alias" => Some(2),
         "bound-session" => None,
         _ => None,
@@ -165,7 +206,6 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
                     i += 1;
                 }
             } else {
-                // --bound-session consumes ID GENERATION pairs until the next known --option.
                 while i < args.len() {
                     if let Some(next_flag) = args[i].strip_prefix("--") {
                         if KNOWN_FLAGS.contains(&next_flag) {
@@ -190,11 +230,21 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
     if selected != contract_digest() {
         return Err("incompatible contract digest".into());
     }
-    let pipe = flag(&options, "pipe")?.to_string();
+    let endpoint = parse_endpoint(&options)?;
 
-    const READ_FLAGS: &[&str] = &["pipe", "contract-digest"];
+    const READ_FLAGS: &[&str] = &["pipe", "endpoint", "contract-digest"];
+    const HELD_BY_FLAGS: &[&str] = &[
+        "pipe",
+        "endpoint",
+        "contract-digest",
+        "holder-session",
+        "holder-alias",
+        "session",
+        "alias",
+    ];
     const COMMON_MUT: &[&str] = &[
         "pipe",
+        "endpoint",
         "contract-digest",
         "caller",
         "op-id",
@@ -207,7 +257,10 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
             return Err("missing positional argument".into());
         }
         if positional.len() > expected {
-            return Err(format!("unexpected positional argument: {}", positional[expected]));
+            return Err(format!(
+                "unexpected positional argument: {}",
+                positional[expected]
+            ));
         }
         Ok(())
     };
@@ -217,18 +270,16 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
             exact_pos(2)?;
             check_allowed_flags(&options, READ_FLAGS)?;
             return Ok(Command::Get {
-                pipe,
-                digest: selected,
+                endpoint,
                 doc_id: positional[1].clone(),
             });
         }
-        "intent" => {
-            exact_pos(2)?;
-            check_allowed_flags(&options, READ_FLAGS)?;
-            return Ok(Command::Intent {
-                pipe,
-                digest: selected,
-                op_id: positional[1].clone(),
+        "held-by" => {
+            exact_pos(1)?;
+            check_allowed_flags(&options, HELD_BY_FLAGS)?;
+            return Ok(Command::HeldBy {
+                endpoint,
+                holder: holder(&options)?,
             });
         }
         _ => {}
@@ -339,7 +390,7 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
                 ("alias", "create") => {
                     check_allowed_flags(&options, &allowed_with(&["bound-session"]))?;
                     let v = values(&options, "bound-session")?;
-                    if v.is_empty() || v.len() % 2 != 0 {
+                    if v.is_empty() || !v.len().is_multiple_of(2) {
                         return Err("bound sessions require ID GENERATION pairs".into());
                     }
                     Action::AliasCreate {
@@ -401,8 +452,7 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
         action,
     };
     Ok(Command::Mutate {
-        pipe,
-        digest: selected,
+        endpoint,
         capacity,
         request,
     })
@@ -411,57 +461,76 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
 fn run() -> std::result::Result<(), CliError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = parse_cli(&args).map_err(CliError::Usage)?;
-    let (pipe, selected) = match &cmd {
+    match cmd {
         Command::Contract => {
             println!("{} {}", PROTOCOL, contract_digest());
-            return Ok(());
+            Ok(())
         }
         Command::Help => {
             println!("{HELP}");
-            return Ok(());
+            Ok(())
         }
-        Command::Get { pipe, digest, .. }
-        | Command::Intent { pipe, digest, .. }
-        | Command::Mutate { pipe, digest, .. } => (pipe.clone(), digest.clone()),
-    };
-    #[cfg(not(windows))]
-    {
-        let _ = (pipe, selected, cmd);
-        Err(CliError::Runtime(
-            "this local CLI requires Windows named pipes; use the Rust API on other hosts".into(),
-        ))
-    }
-    #[cfg(windows)]
-    {
-        let client = membus::client::Client::connect_pipe(
-            std::path::Path::new(&pipe),
-            membus::client::Options::new("scratch-cli", 2 * 1048576),
-            Instant::now() + Duration::from_secs(5),
-        )
-        .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let mut core = Core::new(
-            Resident::new(client, Duration::from_secs(5)),
-            Capacity::default(),
-            &selected,
-        )
-        .map_err(|e| CliError::Runtime(e.to_string()))?;
-        let output = match cmd {
-            Command::Get { doc_id, .. } => {
-                serde_json::to_value(core.document(&doc_id).map_err(|e| CliError::Runtime(e.to_string()))?).unwrap()
-            }
-            Command::Intent { op_id, .. } => {
-                serde_json::to_value(core.intent(&op_id).map_err(|e| CliError::Runtime(e.to_string()))?).unwrap()
-            }
-            Command::Mutate {
-                capacity, request, ..
-            } => {
-                core.capacity = capacity;
-                serde_json::to_value(core.execute(&request).map_err(|e| CliError::Runtime(e.to_string()))?).unwrap()
-            }
-            Command::Contract | Command::Help => unreachable!(),
-        };
-        println!("{}", serde_json::to_string(&output).unwrap());
-        Ok(())
+        Command::Get { endpoint, doc_id } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let output = rt.block_on(async move {
+                let client = membus::Client::connect(&endpoint)
+                    .await
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                let core = ScratchpadsV2::with_default_namespace(client, Capacity::default());
+                let doc = core
+                    .get_document_with_body(&doc_id)
+                    .await
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                serde_json::to_string(&doc).map_err(|e| CliError::Runtime(e.to_string()))
+            })?;
+            println!("{output}");
+            Ok(())
+        }
+        Command::HeldBy { endpoint, holder } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let output = rt.block_on(async move {
+                let client = membus::Client::connect(&endpoint)
+                    .await
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                let core = ScratchpadsV2::with_default_namespace(client, Capacity::default());
+                let page = core
+                    .list_held_by_holder(&holder, None, 0)
+                    .await
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                serde_json::to_string(&page).map_err(|e| CliError::Runtime(e.to_string()))
+            })?;
+            println!("{output}");
+            Ok(())
+        }
+        Command::Mutate {
+            endpoint,
+            capacity,
+            request,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            let output = rt.block_on(async move {
+                let client = membus::Client::connect(&endpoint)
+                    .await
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                let core = ScratchpadsV2::with_default_namespace(client, capacity);
+                let out = core
+                    .execute(&request)
+                    .await
+                    .map_err(|e| CliError::Runtime(e.to_string()))?;
+                serde_json::to_string(&out).map_err(|e| CliError::Runtime(e.to_string()))
+            })?;
+            println!("{output}");
+            Ok(())
+        }
     }
 }
 
@@ -608,6 +677,33 @@ mod cli_tests {
                 }
             }
             _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn rejects_remote_unc_and_malformed_named_pipes() {
+        let d = contract_digest();
+        let bad_pipes = [
+            r"\\attacker\pipe\evil",
+            r"\\192.168.1.5\pipe\scratch",
+            r"\\?\pipe\scratch",
+            r"\\.\pipe\",
+            r"\\.\pipe\foo/bar",
+            r"\\.\pipe\foo\bar",
+            r"\\.\pipe\..",
+            r"\\.\pipe\a..b",
+            "\\\\.\\pipe\\bad\0leaf",
+            "relative-pipe",
+        ];
+        for bad in bad_pipes {
+            assert!(
+                parse_cli(&s(&["get", "doc1", "--pipe", bad, "--contract-digest", &d])).is_err(),
+                "--pipe must reject '{bad}'"
+            );
+            assert!(
+                parse_cli(&s(&["get", "doc1", "--endpoint", bad, "--contract-digest", &d])).is_err(),
+                "--endpoint must reject '{bad}'"
+            );
         }
     }
 }

@@ -1,0 +1,1197 @@
+//! `membus` v2 native backend & core (`ScratchpadsV2`).
+//!
+//! Upgrades scratchpad persistence onto `membus` v2 primitives:
+//! - **Single-Tx Atomic Create & Pin (`commit_indexed_tx` + `VersionGuard` + `Ack::Flush`):**
+//!   Every referenced `holder` (and open bound sessions for an `Alias`) is guarded as open
+//!   inside the exact same RocksDB `OptimisticTransactionDB` commit as `doc/<id>`. Concurrent
+//!   holder closure atomically rejects with `Error::Conflict`, eliminating v1's 3-step
+//!   `pin_intent` 2PC and postcheck split-brain states.
+//! - **Content-Addressed Binary Bodies (`CF_BLOB` `put_cas_blob` / `get_cas_blob`):**
+//!   Stores raw binary bodies up to [`MAX_BODY_V2`] directly in `CF_BLOB` (SHA-256 verified
+//!   natively and on readback; eliminates 4x JSON `[u8]` inflation and the 64 KiB cap) while
+//!   recording `body_sha256` and `body_len` in [`DocumentV2`] metadata. Fails closed with
+//!   [`Error::Corrupt`] on digest or length mismatch.
+//! - **Reverse Holder->Doc Edges (`idx_edge`):**
+//!   Maintains bidirectional `holder --holds--> doc` (and `session --binds--> alias`) graph
+//!   edges atomically on every mutation, enabling O(degree) [`ScratchpadsV2::list_held_by_holder`]
+//!   enumeration when a holder closes.
+//! - **Explicit Owner-Closure Witness Invariant:**
+//!   Unsealed held scratchpads NEVER have TTL auto-expiry or automatic deletion. An idle or
+//!   unknown holder remains retained until explicit owner closure witness or authorized unpin.
+//!   Cold tiering (`TieringManager`) may ONLY ever apply to explicitly sealed closure artifacts,
+//!   never unsealed holds.
+
+use membus::{
+    Ack, Client, ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations, IndexedMutation,
+    MembusError, MutationOp, NeighborQueryOptions, VersionGuard, WriteMutation,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    digest, document_key, identifier, json, Action, Alias, Capacity, Error, Holder, Outcome, Pin,
+    Record, Request, Result, SessionHolder, Snapshot, Token, MAX_METADATA, MAX_PINS, MAX_RECORD,
+};
+
+/// Wire/storage protocol identifier for `membus` v2 scratchpad records.
+pub const PROTOCOL_V2: &str = "membus.scratchpads/2";
+
+/// Default membus namespace for scratchpad records and CAS blobs.
+pub const DEFAULT_NAMESPACE: &str = "scratch";
+
+/// Graph secondary index ID for `holder --holds--> doc` and `session --binds--> alias` edges.
+pub const IDX_HOLDER_DOC: &str = "holder_doc";
+
+/// Graph edge relation label from a live holder (session or alias) to a held document.
+pub const REL_HOLDS: &[u8] = b"holds";
+
+/// Graph edge relation label from a bound session to an active sharing alias.
+pub const REL_BINDS: &[u8] = b"binds";
+
+/// Maximum binary body size stored in `CF_BLOB` (16 MiB, matching membus v2 value limit).
+pub const MAX_BODY_V2: usize = 16 * 1024 * 1024;
+
+/// Maximum page limit for O(degree) neighbor enumeration.
+pub const MAX_NEIGHBOR_LIMIT: usize = 256;
+
+/// Default page limit for neighbor enumeration when caller passes 0.
+pub const DEFAULT_NEIGHBOR_LIMIT: usize = 64;
+
+/// Metadata-only document record stored in `CF_KV` under `doc/<len>-<hex>`.
+///
+/// Raw binary bodies live in `CF_BLOB` addressed by `body_sha256` (eliminating JSON `[u8]`
+/// array inflation). When `sealed == true`, `body_sha256` is `None` and `body_len == 0`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentV2 {
+    pub doc_id: String,
+    pub owner_claim: String,
+    pub body_sha256: Option<String>,
+    pub body_len: u64,
+    pub body_revision: u64,
+    pub pins: Vec<Pin>,
+    pub sealed: bool,
+}
+
+/// Hydrated v2 document metadata paired with its verified raw binary body (if unsealed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentBody {
+    pub snapshot: Snapshot<DocumentV2>,
+    pub body_bytes: Option<Vec<u8>>,
+}
+
+/// Paginated O(degree) result returned by [`ScratchpadsV2::list_held_by_holder`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldDocPage {
+    pub doc_ids: Vec<String>,
+    pub next_cursor: Option<Vec<u8>>,
+    pub truncated: bool,
+    pub snapshot_seq: u64,
+}
+
+/// Paginated O(degree) result returned by [`ScratchpadsV2::list_aliases_for_session`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundAliasPage {
+    pub aliases: Vec<Token>,
+    pub next_cursor: Option<Vec<u8>>,
+    pub truncated: bool,
+    pub snapshot_seq: u64,
+}
+
+/// Encode the canonical graph node ID for a [`Holder`] (`holder/...` or `alias/...`).
+pub fn holder_node_id(holder: &Holder) -> Result<Vec<u8>> {
+    holder.validate()?;
+    match holder {
+        Holder::Session(t) => Ok(t.key("holder")?.into_bytes()),
+        Holder::Alias(t) => Ok(t.key("alias")?.into_bytes()),
+    }
+}
+
+/// Encode the canonical graph node ID for a document (`doc/...`).
+pub fn doc_node_id(doc_id: &str) -> Result<Vec<u8>> {
+    Ok(document_key(doc_id)?.into_bytes())
+}
+
+fn map_membus_err(err: MembusError) -> Error {
+    match err {
+        MembusError::Conflict { .. } | MembusError::TxConflict(_) => Error::Conflict,
+        MembusError::Corruption(_) => Error::Corrupt,
+        MembusError::InvalidArgument(msg) => Error::Invalid(msg),
+        MembusError::NotFound(_) => Error::NotFound,
+        MembusError::FrameTooLarge { .. } => Error::Capacity,
+        MembusError::Busy { reason, .. } => Error::Unavailable(reason),
+        MembusError::Closed | MembusError::Io(_) => Error::Uncertain(err.to_string()),
+        other => Error::Unavailable(other.to_string()),
+    }
+}
+
+fn parse_sha256_hex(hex: &str) -> Result<[u8; 32]> {
+    if hex.len() != 64 {
+        return Err(Error::Corrupt);
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = from_hex_nibble(chunk[0])?;
+        let lo = from_hex_nibble(chunk[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn from_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(Error::Corrupt),
+    }
+}
+
+fn format_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for &b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn validate_document_v2(id: &str, d: &DocumentV2) -> Result<()> {
+    if d.doc_id != id || d.pins.is_empty() || d.pins.len() > MAX_PINS {
+        return Err(Error::Corrupt);
+    }
+    if d.sealed {
+        if d.body_sha256.is_some() || d.body_len != 0 {
+            return Err(Error::Corrupt);
+        }
+    } else {
+        let Some(hex) = &d.body_sha256 else {
+            return Err(Error::Corrupt);
+        };
+        parse_sha256_hex(hex)?;
+        if d.body_len as usize > MAX_BODY_V2 {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+fn build_doc_edges(doc: &DocumentV2) -> Result<IndexMutations> {
+    if doc.sealed {
+        return Ok(IndexMutations::default());
+    }
+    let dst = doc_node_id(&doc.doc_id)?;
+    let mut edges = Vec::with_capacity(doc.pins.len());
+    for pin in &doc.pins {
+        if pin.closure_ref.is_none() {
+            edges.push(GraphEdgeEntry {
+                index_id: IDX_HOLDER_DOC.to_owned(),
+                src_id: holder_node_id(&pin.holder)?,
+                rel_label: REL_HOLDS.to_vec(),
+                dst_id: dst.clone(),
+                meta: doc.doc_id.as_bytes().to_vec(),
+            });
+        }
+    }
+    Ok(IndexMutations {
+        ordered: Vec::new(),
+        edges,
+    })
+}
+
+fn build_alias_edges(alias: &Alias) -> Result<IndexMutations> {
+    if alias.closure_ref.is_some() {
+        return Ok(IndexMutations::default());
+    }
+    let dst = alias.token.key("alias")?.into_bytes();
+    let meta = json(&alias.token)?;
+    let mut edges = Vec::with_capacity(alias.bound_sessions.len());
+    for session in &alias.bound_sessions {
+        edges.push(GraphEdgeEntry {
+            index_id: IDX_HOLDER_DOC.to_owned(),
+            src_id: session.key("holder")?.into_bytes(),
+            rel_label: REL_BINDS.to_vec(),
+            dst_id: dst.clone(),
+            meta: meta.clone(),
+        });
+    }
+    Ok(IndexMutations {
+        ordered: Vec::new(),
+        edges,
+    })
+}
+
+/// `membus` v2 native scratchpads engine.
+///
+/// Uses atomic multi-key `commit_indexed_tx` with `VersionGuard` preconditions + `Ack::Flush`,
+/// `CF_BLOB` content-addressed binary bodies, and `idx_edge` reverse holder-to-document edges.
+#[derive(Clone)]
+pub struct ScratchpadsV2 {
+    client: Client,
+    namespace: String,
+    pub capacity: Capacity,
+}
+
+impl ScratchpadsV2 {
+    /// Create a v2 scratchpads engine targeting `namespace` with an explicit `capacity` policy.
+    ///
+    /// Default [`Capacity::default`] refuses all writes until provisioned via
+    /// [`Capacity::owned_pilot`].
+    pub fn new(client: Client, namespace: impl Into<String>, capacity: Capacity) -> Self {
+        Self {
+            client,
+            namespace: namespace.into(),
+            capacity,
+        }
+    }
+
+    /// Create a v2 scratchpads engine in [`DEFAULT_NAMESPACE`].
+    pub fn with_default_namespace(client: Client, capacity: Capacity) -> Self {
+        Self::new(client, DEFAULT_NAMESPACE, capacity)
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    async fn load<T: DeserializeOwned>(&self, key: &str, kind: &str) -> Result<Option<Snapshot<T>>> {
+        let Some(stored) = self
+            .client
+            .get(&self.namespace, key.as_bytes())
+            .await
+            .map_err(map_membus_err)?
+        else {
+            return Ok(None);
+        };
+        if stored.value.len() > MAX_RECORD {
+            return Err(Error::Corrupt);
+        }
+        let record: Record<T> =
+            serde_json::from_slice(&stored.value).map_err(|_| Error::Corrupt)?;
+        if record.protocol != PROTOCOL_V2
+            || record.record_kind != kind
+            || record.revision == 0
+            || stored.meta.version == 0
+        {
+            return Err(Error::Incompatible);
+        }
+        Ok(Some(Snapshot {
+            version: stored.meta.version,
+            record,
+        }))
+    }
+
+    /// Read document metadata (`DocumentV2`) without hydrating the binary body from `CF_BLOB`.
+    pub async fn document(&self, id: &str) -> Result<Snapshot<DocumentV2>> {
+        let s: Snapshot<DocumentV2> = self
+            .load(&document_key(id)?, "document")
+            .await?
+            .ok_or(Error::NotFound)?;
+        validate_document_v2(id, &s.record.value)?;
+        Ok(s)
+    }
+
+    /// Read document metadata AND hydrate its SHA-256-verified raw binary body from `CF_BLOB`.
+    ///
+    /// Fails closed with [`Error::Corrupt`] if the CAS blob is missing for an unsealed document,
+    /// its length does not match `body_len`, or its SHA-256 digest does not match `body_sha256`.
+    pub async fn get_document_with_body(&self, id: &str) -> Result<DocumentBody> {
+        let snapshot = self.document(id).await?;
+        let doc = &snapshot.record.value;
+        if doc.sealed {
+            return Ok(DocumentBody {
+                snapshot,
+                body_bytes: None,
+            });
+        }
+        let hex = doc.body_sha256.as_deref().ok_or(Error::Corrupt)?;
+        let expected_sha = parse_sha256_hex(hex)?;
+        let raw = self
+            .client
+            .get_cas_blob(&self.namespace, expected_sha)
+            .await
+            .map_err(map_membus_err)?
+            .ok_or(Error::Corrupt)?;
+
+        if raw.len() as u64 != doc.body_len {
+            return Err(Error::Corrupt);
+        }
+        let actual_sha: [u8; 32] = Sha256::digest(&raw).into();
+        if actual_sha != expected_sha {
+            return Err(Error::Corrupt);
+        }
+
+        Ok(DocumentBody {
+            snapshot,
+            body_bytes: Some(raw),
+        })
+    }
+
+    /// Read a registered session holder record.
+    pub async fn holder(&self, token: &Token) -> Result<Snapshot<SessionHolder>> {
+        let s: Snapshot<SessionHolder> = self
+            .load(&token.key("holder")?, "holder")
+            .await?
+            .ok_or(Error::UnknownHolder)?;
+        if s.record.value.token != *token {
+            return Err(Error::Corrupt);
+        }
+        Ok(s)
+    }
+
+    /// Read a registered sharing alias record.
+    pub async fn alias(&self, token: &Token) -> Result<Snapshot<Alias>> {
+        let s: Snapshot<Alias> = self
+            .load(&token.key("alias")?, "alias")
+            .await?
+            .ok_or(Error::UnknownHolder)?;
+        if s.record.value.token != *token {
+            return Err(Error::Corrupt);
+        }
+        Ok(s)
+    }
+
+    /// O(degree) enumeration of all unsealed documents currently held by `holder` via `idx_edge`.
+    pub async fn list_held_by_holder(
+        &self,
+        holder: &Holder,
+        after_cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<HeldDocPage> {
+        let node = holder_node_id(holder)?;
+        let clamped = if limit == 0 {
+            DEFAULT_NEIGHBOR_LIMIT
+        } else {
+            limit.min(MAX_NEIGHBOR_LIMIT)
+        };
+        let snap = self.client.open_snapshot().await.map_err(map_membus_err)?;
+        let page = snap
+            .query_neighbors(
+                &self.namespace,
+                IDX_HOLDER_DOC,
+                &node,
+                NeighborQueryOptions {
+                    direction: GraphDirection::Out,
+                    rel_filter: Some(REL_HOLDS.to_vec()),
+                    after_cursor,
+                    limit: clamped,
+                },
+            )
+            .await
+            .map_err(map_membus_err)?;
+        let _ = snap.close().await;
+
+        let mut doc_ids = Vec::with_capacity(page.edges.len());
+        for edge in page.edges {
+            let doc_id = String::from_utf8(edge.meta).map_err(|_| Error::Corrupt)?;
+            if edge.dst_id != doc_node_id(&doc_id)? {
+                return Err(Error::Corrupt);
+            }
+            doc_ids.push(doc_id);
+        }
+        Ok(HeldDocPage {
+            doc_ids,
+            next_cursor: page.next_cursor,
+            truncated: page.truncated,
+            snapshot_seq: page.snapshot_seq,
+        })
+    }
+
+    /// O(degree) enumeration of all active sharing aliases bound to a session `token` via `idx_edge`.
+    pub async fn list_aliases_for_session(
+        &self,
+        session: &Token,
+        after_cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<BoundAliasPage> {
+        let node = session.key("holder")?.into_bytes();
+        let clamped = if limit == 0 {
+            DEFAULT_NEIGHBOR_LIMIT
+        } else {
+            limit.min(MAX_NEIGHBOR_LIMIT)
+        };
+        let snap = self.client.open_snapshot().await.map_err(map_membus_err)?;
+        let page = snap
+            .query_neighbors(
+                &self.namespace,
+                IDX_HOLDER_DOC,
+                &node,
+                NeighborQueryOptions {
+                    direction: GraphDirection::Out,
+                    rel_filter: Some(REL_BINDS.to_vec()),
+                    after_cursor,
+                    limit: clamped,
+                },
+            )
+            .await
+            .map_err(map_membus_err)?;
+        let _ = snap.close().await;
+
+        let mut aliases = Vec::with_capacity(page.edges.len());
+        for edge in page.edges {
+            let tok: Token = serde_json::from_slice(&edge.meta).map_err(|_| Error::Corrupt)?;
+            if edge.dst_id != tok.key("alias")?.into_bytes() {
+                return Err(Error::Corrupt);
+            }
+            aliases.push(tok);
+        }
+        Ok(BoundAliasPage {
+            aliases,
+            next_cursor: page.next_cursor,
+            truncated: page.truncated,
+            snapshot_seq: page.snapshot_seq,
+        })
+    }
+
+    fn outcome(version: u64, sealed: bool) -> Outcome {
+        Outcome {
+            version,
+            sealed,
+            index_coverage: "exact_id_and_holder_doc_idx_edge;explicit_closure_only".into(),
+        }
+    }
+
+    fn expect(actual: u64, expected: u64) -> Result<()> {
+        if actual != expected {
+            Err(Error::Conflict)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn replay<T>(&self, s: &Snapshot<T>, req: &Request) -> Result<bool> {
+        if s.record.last_op_id != req.op_id {
+            return Ok(false);
+        }
+        if s.record.payload_digest != digest(&json(req)?) {
+            return Err(Error::OperationMismatch);
+        }
+        Ok(true)
+    }
+
+    fn encode_record<T: Serialize>(
+        kind: &str,
+        old: Option<&Snapshot<T>>,
+        value: &T,
+        req: &Request,
+    ) -> Result<Vec<u8>> {
+        let revision = old.map_or(Ok(1), |o| {
+            o.record.revision.checked_add(1).ok_or(Error::Capacity)
+        })?;
+        let record = Record {
+            protocol: PROTOCOL_V2.into(),
+            record_kind: kind.into(),
+            revision,
+            last_op_id: req.op_id.clone(),
+            payload_digest: digest(&json(req)?),
+            value,
+        };
+        let bytes = json(&record)?;
+        if bytes.len() > MAX_METADATA {
+            return Err(Error::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    async fn holder_state(&self, h: &Holder) -> Result<(String, Option<String>)> {
+        h.validate()?;
+        match h {
+            Holder::Session(t) => {
+                let s = self.holder(t).await?;
+                Ok((s.record.value.owner_claim, s.record.value.closure_ref))
+            }
+            Holder::Alias(t) => {
+                let s = self.alias(t).await?;
+                Ok((s.record.value.owner_scope, s.record.value.closure_ref))
+            }
+        }
+    }
+
+    /// Collect optimistic `VersionGuard`s proving `holder` (and any open bound session for an
+    /// `Alias`) remains open at the exact commit point of `commit_indexed_tx`.
+    async fn open_holder_guards(&self, h: &Holder) -> Result<Vec<VersionGuard>> {
+        h.validate()?;
+        match h {
+            Holder::Session(t) => {
+                let key = t.key("holder")?;
+                let s = self.holder(t).await?;
+                if s.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                Ok(vec![VersionGuard {
+                    namespace: self.namespace.clone(),
+                    key: key.into_bytes(),
+                    expected: ExpectedVersion::Version(s.version),
+                }])
+            }
+            Holder::Alias(t) => {
+                let alias_key = t.key("alias")?;
+                let a = self.alias(t).await?;
+                if a.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                let mut guards = Vec::with_capacity(1 + a.record.value.bound_sessions.len());
+                guards.push(VersionGuard {
+                    namespace: self.namespace.clone(),
+                    key: alias_key.into_bytes(),
+                    expected: ExpectedVersion::Version(a.version),
+                });
+                let mut open_members = 0usize;
+                let mut unknown_members = 0usize;
+                for bound in &a.record.value.bound_sessions {
+                    let hk = bound.key("holder")?;
+                    match self.holder(bound).await {
+                        Ok(hs) => {
+                            if hs.record.value.closure_ref.is_none() {
+                                open_members += 1;
+                                guards.push(VersionGuard {
+                                    namespace: self.namespace.clone(),
+                                    key: hk.into_bytes(),
+                                    expected: ExpectedVersion::Version(hs.version),
+                                });
+                            }
+                        }
+                        Err(Error::UnknownHolder) => unknown_members += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if open_members == 0 {
+                    return Err(if unknown_members > 0 {
+                        Error::UnknownHolder
+                    } else {
+                        Error::HolderClosed
+                    });
+                }
+                Ok(guards)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_encoded_bytes(
+        &self,
+        key: &str,
+        expected: ExpectedVersion,
+        encoded_bytes: Vec<u8>,
+        extra_guards: Vec<VersionGuard>,
+        indexes: Option<IndexMutations>,
+    ) -> Result<u64> {
+        let mut guards = Vec::with_capacity(1 + extra_guards.len());
+        guards.push(VersionGuard {
+            namespace: self.namespace.clone(),
+            key: key.as_bytes().to_vec(),
+            expected,
+        });
+        guards.extend(extra_guards);
+
+        let mutation = IndexedMutation {
+            mutation: WriteMutation {
+                namespace: self.namespace.clone(),
+                key: key.as_bytes().to_vec(),
+                op: MutationOp::Put {
+                    value: encoded_bytes,
+                },
+            },
+            indexes,
+            search_op: None,
+        };
+
+        let commit = self
+            .client
+            .commit_indexed_tx(guards, vec![mutation], Ack::Flush)
+            .await
+            .map_err(map_membus_err)?;
+
+        commit.versions.first().copied().ok_or(Error::Corrupt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_single<T: Serialize>(
+        &self,
+        key: &str,
+        kind: &str,
+        old: Option<&Snapshot<T>>,
+        value: &T,
+        req: &Request,
+        extra_guards: Vec<VersionGuard>,
+        indexes: Option<IndexMutations>,
+        extra_charge_bytes: usize,
+        closure: bool,
+    ) -> Result<u64> {
+        let bytes = Self::encode_record(kind, old, value, req)?;
+        self.capacity.charge(
+            bytes.len().saturating_add(extra_charge_bytes),
+            old.is_none(),
+            closure,
+        )?;
+        let expected = old.map_or(ExpectedVersion::Absent, |o| {
+            ExpectedVersion::Version(o.version)
+        });
+        self.commit_encoded_bytes(key, expected, bytes, extra_guards, indexes)
+            .await
+    }
+
+    /// Execute any scratchpad [`Request`] atomically against `membus` v2 (`Ack::Flush`).
+    pub async fn execute(&self, req: &Request) -> Result<Outcome> {
+        identifier(&req.op_id)?;
+        identifier(&req.caller)?;
+        match &req.action {
+            Action::HolderRegister {
+                token,
+                registration_ref,
+            } => {
+                identifier(registration_ref)?;
+                let k = token.key("holder")?;
+                if let Some(s) = self.load::<SessionHolder>(&k, "holder").await? {
+                    if s.record.value.token != *token {
+                        return Err(Error::Corrupt);
+                    }
+                    if self.replay(&s, req)? {
+                        return Ok(Self::outcome(s.version, false));
+                    }
+                    return Err(Error::Conflict);
+                }
+                let v = SessionHolder {
+                    token: token.clone(),
+                    owner_claim: req.caller.clone(),
+                    registration_ref: registration_ref.clone(),
+                    closure_ref: None,
+                };
+                let ver = self
+                    .commit_single(&k, "holder", None, &v, req, Vec::new(), None, 0, false)
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::HolderClose {
+                token,
+                expected,
+                closure_ref,
+            } => {
+                identifier(closure_ref)?;
+                let s = self.holder(token).await?;
+                if s.record.value.owner_claim != req.caller {
+                    return Err(Error::Unauthorized);
+                }
+                if self.replay(&s, req)? {
+                    return Ok(Self::outcome(s.version, false));
+                }
+                Self::expect(s.version, *expected)?;
+                if s.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                let mut v = s.record.value.clone();
+                v.closure_ref = Some(closure_ref.clone());
+                let ver = self
+                    .commit_single(
+                        &token.key("holder")?,
+                        "holder",
+                        Some(&s),
+                        &v,
+                        req,
+                        Vec::new(),
+                        None,
+                        0,
+                        true,
+                    )
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::AliasCreate {
+                token,
+                bound_sessions,
+            } => {
+                if bound_sessions.is_empty() || bound_sessions.len() > MAX_PINS {
+                    return Err(Error::Invalid("alias bound set".into()));
+                }
+                let mut bound = bound_sessions.clone();
+                bound.sort();
+                bound.dedup();
+                if bound.len() != bound_sessions.len() {
+                    return Err(Error::Invalid("duplicate binding".into()));
+                }
+                let k = token.key("alias")?;
+                if let Some(s) = self.load::<Alias>(&k, "alias").await? {
+                    if s.record.value.token != *token {
+                        return Err(Error::Corrupt);
+                    }
+                    if self.replay(&s, req)? {
+                        return Ok(Self::outcome(s.version, false));
+                    }
+                    return Err(Error::Conflict);
+                }
+                // Guard EVERY bound session as open inside the SAME RocksDB transaction!
+                let mut guards = Vec::with_capacity(bound.len());
+                for t in &bound {
+                    let hk = t.key("holder")?;
+                    let hs = self.holder(t).await?;
+                    if hs.record.value.closure_ref.is_some() {
+                        return Err(Error::HolderClosed);
+                    }
+                    guards.push(VersionGuard {
+                        namespace: self.namespace.clone(),
+                        key: hk.into_bytes(),
+                        expected: ExpectedVersion::Version(hs.version),
+                    });
+                }
+                let v = Alias {
+                    token: token.clone(),
+                    owner_scope: req.caller.clone(),
+                    bound_sessions: bound,
+                    closure_ref: None,
+                };
+                let edges = build_alias_edges(&v)?;
+                let ver = self
+                    .commit_single(&k, "alias", None, &v, req, guards, Some(edges), 0, false)
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::AliasBind {
+                token,
+                expected,
+                session,
+            } => {
+                let s = self.alias(token).await?;
+                if s.record.value.owner_scope != req.caller {
+                    return Err(Error::Unauthorized);
+                }
+                if self.replay(&s, req)? {
+                    return Ok(Self::outcome(s.version, false));
+                }
+                Self::expect(s.version, *expected)?;
+                if s.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                // Guard open existing member(s) + newly bound session inside the SAME commit!
+                let mut guards = Vec::new();
+                let mut open_existing = 0usize;
+                let mut unknown_existing = 0usize;
+                for existing in &s.record.value.bound_sessions {
+                    let hk = existing.key("holder")?;
+                    match self.holder(existing).await {
+                        Ok(hs) => {
+                            if hs.record.value.closure_ref.is_none() {
+                                open_existing += 1;
+                                guards.push(VersionGuard {
+                                    namespace: self.namespace.clone(),
+                                    key: hk.into_bytes(),
+                                    expected: ExpectedVersion::Version(hs.version),
+                                });
+                            }
+                        }
+                        Err(Error::UnknownHolder) => unknown_existing += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if open_existing == 0 {
+                    return Err(if unknown_existing > 0 {
+                        Error::UnknownHolder
+                    } else {
+                        Error::HolderClosed
+                    });
+                }
+                let new_hk = session.key("holder")?;
+                let new_hs = self.holder(session).await?;
+                if new_hs.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                guards.push(VersionGuard {
+                    namespace: self.namespace.clone(),
+                    key: new_hk.into_bytes(),
+                    expected: ExpectedVersion::Version(new_hs.version),
+                });
+
+                let mut v = s.record.value.clone();
+                if v.bound_sessions.contains(session) {
+                    return Err(Error::Conflict);
+                }
+                if v.bound_sessions.len() >= MAX_PINS {
+                    return Err(Error::Capacity);
+                }
+                v.bound_sessions.push(session.clone());
+                v.bound_sessions.sort();
+                let edges = build_alias_edges(&v)?;
+                let ver = self
+                    .commit_single(
+                        &token.key("alias")?,
+                        "alias",
+                        Some(&s),
+                        &v,
+                        req,
+                        guards,
+                        Some(edges),
+                        0,
+                        false,
+                    )
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::AliasClose {
+                token,
+                expected,
+                closure_ref,
+            }
+            | Action::AliasUnbind {
+                token,
+                expected,
+                closure_ref,
+                ..
+            } => {
+                identifier(closure_ref)?;
+                let s = self.alias(token).await?;
+                if s.record.value.owner_scope != req.caller {
+                    return Err(Error::Unauthorized);
+                }
+                if self.replay(&s, req)? {
+                    return Ok(Self::outcome(s.version, false));
+                }
+                Self::expect(s.version, *expected)?;
+                if s.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                let mut v = s.record.value.clone();
+                if let Action::AliasUnbind { session, .. } = &req.action {
+                    if !v.bound_sessions.contains(session) {
+                        return Err(Error::NotFound);
+                    }
+                    v.bound_sessions.retain(|t| t != session);
+                    if v.bound_sessions.is_empty() {
+                        v.closure_ref = Some(closure_ref.clone());
+                    }
+                } else {
+                    v.closure_ref = Some(closure_ref.clone());
+                }
+                let edges = build_alias_edges(&v)?;
+                let ver = self
+                    .commit_single(
+                        &token.key("alias")?,
+                        "alias",
+                        Some(&s),
+                        &v,
+                        req,
+                        Vec::new(),
+                        Some(edges),
+                        0,
+                        true,
+                    )
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::AliasReconcile { token, expected } => {
+                let s = self.alias(token).await?;
+                if self.replay(&s, req)? {
+                    return Ok(Self::outcome(s.version, false));
+                }
+                Self::expect(s.version, *expected)?;
+                if s.record.value.closure_ref.is_some() {
+                    return Ok(Self::outcome(s.version, false));
+                }
+                let mut refs = Vec::new();
+                for t in &s.record.value.bound_sessions {
+                    match self.holder_state(&Holder::Session(t.clone())).await {
+                        Ok((_, Some(w))) => refs.push((t.clone(), w)),
+                        // Unknown or open session MUST retain the alias unclosed!
+                        Ok((_, None)) | Err(Error::UnknownHolder) => {
+                            return Ok(Self::outcome(s.version, false));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if refs.is_empty() {
+                    return Err(Error::Corrupt);
+                }
+                let mut v = s.record.value.clone();
+                v.closure_ref = Some(format!("bound-closures-sha256:{}", digest(&json(&refs)?)));
+                let edges = build_alias_edges(&v)?;
+                let ver = self
+                    .commit_single(
+                        &token.key("alias")?,
+                        "alias",
+                        Some(&s),
+                        &v,
+                        req,
+                        Vec::new(),
+                        Some(edges),
+                        0,
+                        true,
+                    )
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::Create {
+                doc_id,
+                holder,
+                body_bytes,
+            } => {
+                self.create_or_pin(req, doc_id, 0, holder, Some(body_bytes))
+                    .await
+            }
+            Action::Pin {
+                doc_id,
+                expected,
+                holder,
+            } => self.create_or_pin(req, doc_id, *expected, holder, None).await,
+            Action::Update {
+                doc_id,
+                expected,
+                body_bytes,
+            } => {
+                if body_bytes.len() > MAX_BODY_V2 {
+                    return Err(Error::Capacity);
+                }
+                let s = self.document(doc_id).await?;
+                if s.record.value.owner_claim != req.caller {
+                    return Err(Error::Unauthorized);
+                }
+                if self.replay(&s, req)? {
+                    return Ok(Self::outcome(s.version, s.record.value.sealed));
+                }
+                Self::expect(s.version, *expected)?;
+                if s.record.value.sealed {
+                    return Err(Error::DocumentGone);
+                }
+                // Pre-validate metadata encoding AND charge capacity BEFORE writing CF_BLOB!
+                let local_sha: [u8; 32] = Sha256::digest(body_bytes).into();
+                let mut v = s.record.value.clone();
+                v.body_sha256 = Some(format_sha256_hex(&local_sha));
+                v.body_len = body_bytes.len() as u64;
+                v.body_revision = v.body_revision.checked_add(1).ok_or(Error::Capacity)?;
+                let edges = build_doc_edges(&v)?;
+                let encoded = Self::encode_record("document", Some(&s), &v, req)?;
+                self.capacity.charge(
+                    encoded.len().saturating_add(body_bytes.len()),
+                    false,
+                    false,
+                )?;
+                let persisted_sha = self
+                    .client
+                    .put_cas_blob(&self.namespace, body_bytes, Ack::Flush)
+                    .await
+                    .map_err(map_membus_err)?;
+                if persisted_sha != local_sha {
+                    return Err(Error::Corrupt);
+                }
+                let ver = self
+                    .commit_encoded_bytes(
+                        &document_key(doc_id)?,
+                        ExpectedVersion::Version(s.version),
+                        encoded,
+                        Vec::new(),
+                        Some(edges),
+                    )
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::Unpin {
+                doc_id,
+                expected,
+                holder,
+                closure_ref,
+            } => {
+                identifier(closure_ref)?;
+                if self.holder_state(holder).await?.0 != req.caller {
+                    return Err(Error::Unauthorized);
+                }
+                let s = self.document(doc_id).await?;
+                if self.replay(&s, req)? {
+                    return Ok(Self::outcome(s.version, s.record.value.sealed));
+                }
+                Self::expect(s.version, *expected)?;
+                if s.record.value.sealed {
+                    return Err(Error::DocumentGone);
+                }
+                let mut v = s.record.value.clone();
+                let p = v
+                    .pins
+                    .iter_mut()
+                    .find(|p| p.holder == *holder)
+                    .ok_or(Error::NotFound)?;
+                if p.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                p.closure_ref = Some(closure_ref.clone());
+                let edges = build_doc_edges(&v)?;
+                let ver = self
+                    .commit_single(
+                        &document_key(doc_id)?,
+                        "document",
+                        Some(&s),
+                        &v,
+                        req,
+                        Vec::new(),
+                        Some(edges),
+                        0,
+                        true,
+                    )
+                    .await?;
+                Ok(Self::outcome(ver, false))
+            }
+            Action::Reconcile { doc_id, expected } => {
+                let s = self.document(doc_id).await?;
+                if self.replay(&s, req)? || s.record.value.sealed {
+                    return Ok(Self::outcome(s.version, s.record.value.sealed));
+                }
+                Self::expect(s.version, *expected)?;
+                let mut v = s.record.value.clone();
+                for p in &mut v.pins {
+                    if p.closure_ref.is_some() {
+                        continue;
+                    }
+                    match self.holder_state(&p.holder).await {
+                        Ok((_, Some(w))) => p.closure_ref = Some(w),
+                        // HARD FOUNDER INVARIANT: Unknown or idle/open holder is retention, NEVER closure!
+                        Ok((_, None)) | Err(Error::UnknownHolder) => (),
+                        Err(e) => return Err(e),
+                    }
+                }
+                if v.pins.iter().all(|p| p.closure_ref.is_some()) {
+                    v.sealed = true;
+                    v.body_sha256 = None;
+                    v.body_len = 0;
+                }
+                if v == s.record.value {
+                    return Ok(Self::outcome(s.version, false));
+                }
+                let sealed = v.sealed;
+                let edges = build_doc_edges(&v)?;
+                let ver = self
+                    .commit_single(
+                        &document_key(doc_id)?,
+                        "document",
+                        Some(&s),
+                        &v,
+                        req,
+                        Vec::new(),
+                        Some(edges),
+                        0,
+                        true,
+                    )
+                    .await?;
+                Ok(Self::outcome(ver, sealed))
+            }
+        }
+    }
+
+    async fn create_or_pin(
+        &self,
+        req: &Request,
+        doc_id: &str,
+        expected: u64,
+        holder: &Holder,
+        body: Option<&[u8]>,
+    ) -> Result<Outcome> {
+        holder.validate()?;
+        let dk = document_key(doc_id)?;
+        if body.is_some_and(|b| b.len() > MAX_BODY_V2) {
+            return Err(Error::Capacity);
+        }
+
+        let payload_hash = digest(&json(req)?);
+        let existing = self.load::<DocumentV2>(&dk, "document").await?;
+        if let Some(s) = &existing {
+            validate_document_v2(doc_id, &s.record.value)?;
+            if s.record.last_op_id == req.op_id {
+                if s.record.payload_digest != payload_hash {
+                    return Err(Error::OperationMismatch);
+                }
+                return Ok(Self::outcome(s.version, s.record.value.sealed));
+            }
+            if let Some(p) = s.record.value.pins.iter().find(|p| p.op_id == req.op_id) {
+                if p.payload_digest != payload_hash || p.holder != *holder {
+                    return Err(Error::OperationMismatch);
+                }
+                return Ok(Self::outcome(s.version, s.record.value.sealed));
+            }
+            if s.record.value.sealed {
+                return Err(Error::DocumentGone);
+            }
+        }
+
+        Self::expect(existing.as_ref().map_or(0, |s| s.version), expected)?;
+        if body.is_some() && existing.is_some() {
+            return Err(Error::Conflict);
+        }
+        if body.is_none() && existing.is_none() {
+            return Err(Error::NotFound);
+        }
+
+        // Collect optimistic VersionGuards proving the holder (and open bound sessions)
+        // stay open inside the SAME RocksDB transaction as `doc/<id>`!
+        let holder_guards = self.open_holder_guards(holder).await?;
+
+        // Build next document state and pre-check MAX_PINS, MAX_METADATA, AND Capacity
+        // BEFORE performing any CF_BLOB write so refused requests write zero blobs!
+        let (mut doc, pending_blob) = match (&existing, body) {
+            (None, Some(bytes)) => {
+                let local_sha: [u8; 32] = Sha256::digest(bytes).into();
+                (
+                    DocumentV2 {
+                        doc_id: doc_id.to_owned(),
+                        owner_claim: req.caller.clone(),
+                        body_sha256: Some(format_sha256_hex(&local_sha)),
+                        body_len: bytes.len() as u64,
+                        body_revision: 1,
+                        pins: Vec::new(),
+                        sealed: false,
+                    },
+                    Some((bytes, local_sha)),
+                )
+            }
+            (Some(s), None) => (s.record.value.clone(), None),
+            _ => return Err(Error::Conflict),
+        };
+
+        if let Some(p) = doc.pins.iter_mut().find(|p| p.holder == *holder) {
+            if p.closure_ref.is_none() {
+                return Err(Error::Conflict);
+            }
+            *p = Pin {
+                holder: holder.clone(),
+                closure_ref: None,
+                op_id: req.op_id.clone(),
+                payload_digest: payload_hash,
+            };
+        } else {
+            if doc.pins.len() >= MAX_PINS {
+                return Err(Error::Capacity);
+            }
+            doc.pins.push(Pin {
+                holder: holder.clone(),
+                closure_ref: None,
+                op_id: req.op_id.clone(),
+                payload_digest: payload_hash,
+            });
+        }
+
+        let edges = build_doc_edges(&doc)?;
+        let encoded = Self::encode_record("document", existing.as_ref(), &doc, req)?;
+        let extra_charge_bytes = pending_blob.map_or(0, |(b, _)| b.len());
+        self.capacity.charge(
+            encoded.len().saturating_add(extra_charge_bytes),
+            existing.is_none(),
+            false,
+        )?;
+
+        if let Some((bytes, local_sha)) = pending_blob {
+            let persisted_sha = self
+                .client
+                .put_cas_blob(&self.namespace, bytes, Ack::Flush)
+                .await
+                .map_err(map_membus_err)?;
+            if persisted_sha != local_sha {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        let expected_ver = existing.as_ref().map_or(ExpectedVersion::Absent, |s| {
+            ExpectedVersion::Version(s.version)
+        });
+        let ver = self
+            .commit_encoded_bytes(&dk, expected_ver, encoded, holder_guards, Some(edges))
+            .await?;
+        Ok(Self::outcome(ver, false))
+    }
+}

@@ -1,49 +1,54 @@
 # membus-scratchpads
 
-Rust library and local `scratch` CLI for small held documents in the existing
-membus resident. Every holder has an exact ID and caller-owned generation. Only
-an explicit owner closure or authorized unpin can end a hold. An absent holder,
-process exit, idle interval, session unregister or an old generation never does.
+Rust library and local `scratch` CLI for held documents with explicit owner-closure
+witness semantics over `membus` v2. Every holder has an exact ID and caller-owned
+generation. Only an explicit owner closure witness or authorized unpin can end a
+hold. An absent holder, process exit, idle interval, session unregister, or old
+generation never does.
 
-The implemented scope is exact-ID document create/get/status/update, session
-holder register/close, scratch sharing alias create/bind/unbind/close, document
-pin/unpin, known-intent reconciliation and explicit document/alias closure
-reconciliation. All mutations use flush CAS through the shared Rust client,
-pinned to `767e078aebf2f584e464c6e87bf296267125e3cc`. No resident store is opened
-inside the caller. Existing native folders remain owner artifacts.
+## Hard Retention Invariant
 
-Sealing clears the document's body field. Its completed create intent retains the
-original request and original body as a current, queryable recovery record. A
-create/seal cycle therefore retains body-bearing state beyond historical logs.
+**Unsealed held scratchpads NEVER expire by TTL and are NEVER automatically deleted.**
+An idle or unknown holder MUST remain retained until an explicit owner-closure
+witness is recorded and reconciled. Cold archival via `membus::TieringManager` may
+ONLY ever apply to explicitly sealed closure artifacts, never unsealed holds.
 
-See [the frozen protocol extraction](docs/CORE-CONTRACT.json),
+## Architecture
+
+### `v2_resident::ScratchpadsV2` (`membus.scratchpads/2`)
+
+Built directly on `membus` v2 (`195d00d53d5a2231ab75d08911e214d2ab56bf2b`):
+
+- **Single-Tx Atomic Create & Pin (`commit_indexed_tx` + `VersionGuard` + `Ack::Flush`):**
+  Every referenced `holder` (and open bound sessions for an `Alias`) is guarded as
+  open inside the exact same RocksDB `OptimisticTransactionDB` commit as `doc/<id>`.
+  If a holder closes concurrently, RocksDB atomically rejects the commit with
+  `Error::Conflict`, eliminating v1's 3-step `pin_intent` 2PC and postcheck
+  split-brain states.
+- **Content-Addressed Binary Bodies (`CF_BLOB`):**
+  Raw binary payloads (up to 16 MiB) are persisted via `put_cas_blob` / `get_cas_blob`
+  with native SHA-256 verification and readback length/digest checks, eliminating
+  v1's 4x JSON `[u8]` integer-array inflation and 64 KiB cap. Document metadata
+  records `body_sha256` and `body_len`, failing closed with `Error::Corrupt` on
+  tamper or missing blobs.
+- **Reverse Holder-to-Document Edges (`idx_edge`):**
+  Every `Create`, `Update`, `Pin`, `Unpin`, and `Reconcile` atomically maintains
+  bidirectional `holder --holds--> doc` (and `session --binds--> alias`) graph edges
+  in `idx_edge("holder_doc")`, enabling O(degree) `list_held_by_holder` enumeration
+  when a holder closes.
+
+### Pure Offline `Core<B: Backend>` (`membus.scratchpads/1`)
+
+The pure offline `Backend` trait, `Core<B>`, and frozen v1 protocol extraction
+remain preserved for deterministic offline contract verification. See
+[the frozen protocol extraction](docs/CORE-CONTRACT.json),
 [source and receiving results](docs/SOURCE-RECEIVING.md), and
 [operating limits](docs/CORE-USAGE.md). The protocol extraction's exact SHA-256 is
 `d537f9e8bed9ac4d274c0b5a63d9ab72bea5c7648d364f12fffd72939a2485a8`.
 
-Build with `cargo build --offline --locked`; run `scratch --help` for local CLI
-arguments and `scratch contract` for its exact local contract identity. The CLI
-requires an explicit Windows pipe; library callers can also use the SDK's TCP
-transport where that transport is appropriate. There is no default endpoint.
+## Verification
 
-`Core::new` requires the selected exact digest and an explicit capacity policy.
-Default capacity refuses writes. The owned-pilot allowance accounts for growth
-and closure separately, including body rewrites. It is **not** a resident reserve
-guarantee or shared namespace quota. Installed adoption requires the store owner's
-actual reserve and all-writer admission, a compatible schema negotiator, and the
-owning caller's acceptance. Same-user claim equality is attribution, not ACLs.
-
-Event-driven reaper integration, registry closure capture, lease/host integration,
-bounded index rebuild/listing, schema-registry negotiation and remote scratch
-handshake remain unavailable. An explicit reconcile operates only on its named
-identity and durable witnesses. There is no automatic reaping guarantee, daemon,
-filesystem emulation, native-folder removal or age-based cleanup.
-
-Run deterministic controls with `cargo test --offline --locked --test core`.
-Physical receiving controls need the frozen SDK's resident executable: build it
-with `cargo build --offline --locked -p membus --bin membus`, set
-`SCRATCH_TEST_SERVER` to the resulting executable, then run
-with `SCRATCH_TEST_SERVER_SHA256` set to its independently recorded SHA-256:
-`cargo test --offline --locked --test resident -- --nocapture`. Only fresh owned
-pipe/state is used; each fixture stops and waits for its own resident. Fixture
-state, explicit source note and receiving JSON are retained under ignored `var/`.
+```sh
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --no-fail-fast
+```

@@ -1,587 +1,900 @@
-//! Physical receiving controls. Only unique fixture pipe/state and explicitly named files.
-#![cfg(windows)]
+//! Self-contained `membus` v2 integration tests for `membus-scratchpads` (`v2_resident`).
+//!
+//! Covers:
+//! 1. Concurrent `Pin` / `Create` vs `HolderClose` atomic `VersionGuard` races (zero split-brain).
+//! 2. >64 KiB binary body `CF_BLOB` CAS round-trip + tamper fail-closed (`Error::Corrupt`).
+//! 3. `idx_edge` `list_held_by_holder` & `list_aliases_for_session` O(degree) enumeration and
+//!    reconciliation across multi-holder pins/unpins/closures.
+//! 4. Explicit retention of idle & unknown unsealed holds (hard owner-closure witness invariant).
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
 use membus::{
-    client::{Client, Options, Transport},
-    pipe_io::Pipe,
+    Ack, Client, Endpoint, ExpectedVersion, MembusServer, RocksDbStorage, ServerConfig,
+    ServerHandle, SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig,
+    StorageEngine,
 };
-use membus_scratchpads::{resident::Resident, *};
-mod common;
-use common::{associations_match, expected_pin};
-use std::{
-    fs,
-    io::{self, Read, Write},
-    os::windows::{process::CommandExt, fs::OpenOptionsExt},
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{Arc, Barrier, atomic::{AtomicBool, Ordering}},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+use membus_scratchpads::{
+    document_key,
+    v2_resident::{DocumentV2, ScratchpadsV2, DEFAULT_NAMESPACE},
+    Action, Capacity, Error, Holder, Record, Request, Token, MAX_BODY,
 };
+use tempfile::TempDir;
+use tokio::sync::Barrier;
 
-struct Server {
-    child: Child,
+struct TestEnv {
+    _dir: TempDir,
+    storage: Arc<RocksDbStorage>,
+    server_handle: ServerHandle,
 }
 
-// Fault injection consumes the real resident response prefix then hides it from
-// the shared SDK. No frame parser or substitute server is implemented here.
-struct DropReply {
-    pipe: Pipe,
-    armed: Arc<AtomicBool>,
-    dropped: Arc<AtomicBool>,
-}
-impl Read for DropReply {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let n = self.pipe.read(bytes)?;
-        if n > 0 && self.armed.swap(false, Ordering::SeqCst) {
-            self.dropped.store(true, Ordering::SeqCst);
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "injected lost real reply prefix"));
+impl TestEnv {
+    async fn start() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let signal_cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(signal_cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+            )
+            .expect("open rocksdb"),
+        );
+        let broker = Arc::new(SignalBroker::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            ring,
+            signal_cfg,
+        ));
+        let server = MembusServer::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            broker,
+            ServerConfig::default(),
+        );
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        let server_handle = server.bind_tcp(addr).await.expect("bind tcp");
+        Self {
+            _dir: dir,
+            storage,
+            server_handle,
         }
-        Ok(n)
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        self.server_handle.endpoint().clone()
+    }
+
+    async fn connect(&self) -> ScratchpadsV2 {
+        let client = Client::connect(&self.endpoint())
+            .await
+            .expect("connect client");
+        ScratchpadsV2::with_default_namespace(
+            client,
+            Capacity::owned_pilot(64 * 1024 * 1024, 64 * 1024 * 1024, 4096),
+        )
     }
 }
-impl Write for DropReply {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> { self.pipe.write(b) }
-    fn flush(&mut self) -> io::Result<()> { self.pipe.flush() }
-}
-impl Transport for DropReply {
-    fn deadline(&mut self, until: Instant) -> io::Result<()> { self.pipe.set_deadline(until) }
-}
-struct CutDocumentReply {
-    inner: Resident<DropReply>, armed: Arc<AtomicBool>, cut_once: bool,
-}
-impl Backend for CutDocumentReply {
-    fn get(&mut self, key: &str) -> Result<Option<(u64, Vec<u8>)>> { self.inner.get(key) }
-    fn cas(&mut self, key: &str, expected: u64, bytes: &[u8], op: &str) -> Result<u64> {
-        if key == document_key("uncertain-note")? && self.cut_once {
-            self.cut_once = false; self.armed.store(true, Ordering::SeqCst);
-        }
-        self.inner.cas(key, expected, bytes, op)
-    }
-}
-struct CountDocumentCas<B> { inner: B, document_cas: usize, total_cas: usize }
-impl<B: Backend> Backend for CountDocumentCas<B> {
-    fn get(&mut self, key: &str) -> Result<Option<(u64, Vec<u8>)>> { self.inner.get(key) }
-    fn cas(&mut self, key: &str, expected: u64, bytes: &[u8], op: &str) -> Result<u64> {
-        self.total_cas += 1;
-        if key == document_key("uncertain-note")? { self.document_cas += 1; }
-        self.inner.cas(key, expected, bytes, op)
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        if self.child.try_wait().unwrap().is_none() {
-            self.child.kill().unwrap();
-        }
-        let _ = self.child.wait();
-    }
-}
-fn server(root: &std::path::Path, pipe: &str, generation: u8) -> Server {
-    let bin = std::env::var_os("SCRATCH_TEST_SERVER")
-        .expect("set SCRATCH_TEST_SERVER to the frozen SDK resident executable");
-    let actual_hash = digest(&fs::read(&bin).unwrap());
-    assert_eq!(actual_hash, std::env::var("SCRATCH_TEST_SERVER_SHA256").expect("set the independently recorded build digest"));
-    let child = Command::new(bin)
-        .arg(root.join("state"))
-        .args([
-            "pipe",
-            pipe,
-            "--heartbeat-ms",
-            "0",
-            "--flush-ms",
-            "0",
-            "--idle-ms",
-            "5000",
-        ])
-        .stdin(Stdio::null())
-        .stdout(fs::File::create(root.join(format!("server-{generation}.stdout"))).unwrap())
-        .stderr(fs::File::create(root.join(format!("server-{generation}.stderr"))).unwrap())
-        .creation_flags(0x08000000)
-        .spawn()
-        .unwrap();
-    Server { child }
-}
-fn connect(pipe: &str) -> Core<Resident<Pipe>> {
-    let c = Client::connect_pipe(
-        std::path::Path::new(pipe),
-        Options::new("scratch-owned-receiver", 2 * 1048576),
-        Instant::now() + Duration::from_secs(5),
-    )
-    .unwrap();
-    Core::new(
-        Resident::new(c, Duration::from_secs(5)),
-        Capacity::owned_pilot(64 * 1048576, 64 * 1048576, 4096),
-        &contract_digest(),
-    )
-    .unwrap()
-}
-fn req(id: &str, action: Action) -> Request {
+
+fn req(op_id: &str, action: Action) -> Request {
     Request {
-        op_id: id.into(),
-        caller: "owned-receiving-scope".into(),
+        op_id: op_id.into(),
+        caller: "owner-scope".into(),
         action,
     }
 }
-fn cli(pipe: &str, root: &std::path::Path, args: &[&str], mutate: bool) -> serde_json::Value {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_scratch"));
-    c.args(args)
-        .args(["--pipe", pipe, "--contract-digest", &contract_digest()]);
-    if mutate {
-        c.args([
-            "--caller",
-            "owned-receiving-scope",
-            "--growth-bytes",
-            "16777216",
-            "--closure-bytes",
-            "16777216",
-            "--new-keys",
-            "32",
-        ]);
-    }
-    let o = c
-        .stdin(Stdio::null())
-        .creation_flags(0x08000000)
-        .output()
-        .unwrap();
-    fs::write(root.join(format!("cli-{}.stdout", args[0])), &o.stdout).unwrap();
-    assert!(
-        o.status.success(),
-        "CLI {:?}: {}",
-        args,
-        String::from_utf8_lossy(&o.stderr)
-    );
-    serde_json::from_slice(&o.stdout).unwrap()
-}
-#[test]
-fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("var")
-        .join(format!("receiving-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    let pipe = format!(r"\\.\pipe\scratch-owned-{}-{stamp}", std::process::id());
-    let mut s = server(&root, &pipe, 1);
-    let mut c = connect(&pipe);
-    let epoch = c.backend.client.negotiated().epoch;
-    let a = Token::new("receiver-A", "g1");
-    let b = Token::new("receiver-B", "g1");
-    let av = c
+
+#[tokio::test]
+async fn concurrent_pin_vs_close_holder_atomic_version_guard_zero_split_brain() {
+    let env = TestEnv::start().await;
+    let setup = env.connect().await;
+
+    // Register permanent anchor holder so the document stays unsealed across race rounds.
+    let anchor = Token::new("anchor", "g1");
+    setup
         .execute(&req(
-            "register-A",
+            "reg-anchor",
             Action::HolderRegister {
-                token: a.clone(),
-                registration_ref: "owned registration A".into(),
+                token: anchor.clone(),
+                registration_ref: "anchor-reg".into(),
             },
         ))
-        .unwrap()
-        .version;
-    let bv = c
+        .await
+        .expect("register anchor");
+
+    setup
         .execute(&req(
-            "register-B",
-            Action::HolderRegister {
-                token: b.clone(),
-                registration_ref: "owned registration B".into(),
-            },
-        ))
-        .unwrap()
-        .version;
-    // This separate process is an actual compatible consumer, not a file relocation.
-    let note = root.join("source-note.txt");
-    let original = b"Owned receiving note: retain while any explicit holder is open.\n";
-    fs::write(&note, original).unwrap();
-    let source_hash = digest(original);
-    let created = cli(
-        &pipe,
-        &root,
-        &[
-            "create",
-            "--id",
-            "receiver-note",
-            "--holder-session",
-            "receiver-A",
-            "g1",
-            "--text-file",
-            note.to_str().unwrap(),
-            "--op-id",
-            "receive-note",
-        ],
-        true,
-    );
-    let dv = created["version"].as_u64().unwrap();
-    assert_eq!(
-        c.document("receiver-note").unwrap().record.value.body_bytes,
-        Some(original.to_vec())
-    );
-    let alias = Token::new("receiver-share", "ag1");
-    let alias_v = c
-        .execute(&req(
-            "alias-AB",
-            Action::AliasCreate {
-                token: alias.clone(),
-                bound_sessions: vec![a.clone(), b.clone()],
-            },
-        ))
-        .unwrap()
-        .version;
-    c.execute(&req(
-        "pin-alias",
-        Action::Pin {
-            doc_id: "receiver-note".into(),
-            expected: dv,
-            holder: Holder::Alias(alias.clone()),
-        },
-    ))
-    .unwrap();
-    c.execute(&req(
-        "close-A",
-        Action::HolderClose {
-            token: a.clone(),
-            expected: av,
-            closure_ref: "owner retirement A".into(),
-        },
-    ))
-    .unwrap();
-    c.execute(&req(
-        "alias-after-A",
-        Action::AliasReconcile {
-            token: alias.clone(),
-            expected: alias_v,
-        },
-    ))
-    .unwrap();
-    assert!(c.alias(&alias).unwrap().record.value.closure_ref.is_none());
-    let extra = Token::new("receiver-C", "g1");
-    let extra_v = c.execute(&req("register-extra", Action::HolderRegister { token: extra.clone(), registration_ref: "owned extra holder".into() })).unwrap().version;
-    c.execute(&req("bind-after-A-close", Action::AliasBind { token: alias.clone(), expected: alias_v, session: extra.clone() })).unwrap();
-    let late = Token::new("late-bind-control", "g1");
-    let late_v = c.execute(&req("late-bind-alias", Action::AliasCreate { token: late.clone(), bound_sessions: vec![extra.clone()] })).unwrap().version;
-    c.execute(&req("close-extra", Action::HolderClose { token: extra, expected: extra_v, closure_ref: "owner retirement C".into() })).unwrap();
-    assert_eq!(c.execute(&req("refuse-late-bind", Action::AliasBind { token: late.clone(), expected: late_v, session: b.clone() })), Err(Error::HolderClosed));
-    assert_eq!(c.alias(&late).unwrap().version, late_v);
-    let cur = c.document("receiver-note").unwrap().version;
-    assert!(
-        !c.execute(&req(
-            "document-after-A",
-            Action::Reconcile {
-                doc_id: "receiver-note".into(),
-                expected: cur
-            }
-        ))
-        .unwrap()
-        .sealed
-    );
-    // Independent connections race pin against body update at one expected revision.
-    let next = c.document("receiver-note").unwrap().version;
-    let barrier = Arc::new(Barrier::new(3));
-    let mut joins = Vec::new();
-    for i in 0..2 {
-        let p = pipe.clone();
-        let bar = barrier.clone();
-        let b = b.clone();
-        joins.push(std::thread::spawn(move || {
-            let mut c = connect(&p);
-            bar.wait();
-            let action = if i == 0 {
-                Action::Pin {
-                    doc_id: "receiver-note".into(),
-                    expected: next,
-                    holder: Holder::Session(b),
-                }
-            } else {
-                Action::Update {
-                    doc_id: "receiver-note".into(),
-                    expected: next,
-                    body_bytes: b"concurrent update".to_vec(),
-                }
-            };
-            c.execute(&req(&format!("actual-race-{i}"), action))
-        }));
-    }
-    barrier.wait();
-    let outcomes: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
-    assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 1);
-    assert!(outcomes
-        .iter()
-        .any(|o| matches!(o, Err(Error::Conflict | Error::PendingConflict))));
-    let raced = c.document("receiver-note").unwrap();
-    if outcomes[1].is_ok() {
-        assert_eq!(raced.record.value.body_bytes, Some(b"concurrent update".to_vec()));
-        assert_eq!(raced.record.value.body_revision, 2);
-    }
-    // Exercise and discriminate successful replacement even when the pin wins the race.
-    let replacement = b"independent exact replacement before restart".to_vec();
-    c.execute(&req("guaranteed-update", Action::Update { doc_id: "receiver-note".into(), expected: raced.version, body_bytes: replacement.clone() })).unwrap();
-    let before_restart = c.document("receiver-note").unwrap();
-    assert_eq!(before_restart.record.value.body_bytes, Some(replacement));
-    assert_eq!(before_restart.record.value.body_revision, raced.record.value.body_revision + 1);
-    drop(c);
-    s.child.kill().unwrap();
-    s.child.wait().unwrap();
-    drop(s);
-    let _s2 = server(&root, &pipe, 2);
-    let mut c = connect(&pipe);
-    let new_epoch = c.backend.client.negotiated().epoch;
-    assert_ne!(epoch, new_epoch);
-    assert_eq!(c.document("receiver-note").unwrap(), before_restart);
-    assert!(c.intent("receive-note").unwrap().record.value.completed);
-    c.execute(&req(
-        "close-B",
-        Action::HolderClose {
-            token: b.clone(),
-            expected: bv,
-            closure_ref: "owner retirement B".into(),
-        },
-    ))
-    .unwrap();
-    let expected = c.alias(&alias).unwrap().version;
-    c.execute(&req(
-        "alias-after-B",
-        Action::AliasReconcile {
-            token: alias,
-            expected,
-        },
-    ))
-    .unwrap();
-    let expected = c.document("receiver-note").unwrap().version;
-    assert!(
-        c.execute(&req(
-            "final-explicit-reconcile",
-            Action::Reconcile {
-                doc_id: "receiver-note".into(),
-                expected
-            }
-        ))
-        .unwrap()
-        .sealed
-    );
-    let final_read = cli(&pipe, &root, &["status", "receiver-note"], false);
-    assert_eq!(final_read["record"]["value"]["sealed"], true);
-    assert!(final_read["record"]["value"]["body_bytes"].is_null());
-    let retained = c.intent("receive-note").unwrap();
-    let Action::Create { body_bytes: retained_body, .. } = retained.record.value.request.action else { panic!("wrong create intent") };
-    assert_eq!(retained_body, original);
-    assert_eq!(fs::read(&note).unwrap(), original); // No automatic source-file retirement.
-                                                    // A real final-holder seal races a new pin on independent resident connections.
-    let ctoken = Token::new("race-C", "g1");
-    let dtoken = Token::new("race-D", "g1");
-    let cv = c
-        .execute(&req(
-            "register-C",
-            Action::HolderRegister {
-                token: ctoken.clone(),
-                registration_ref: "owned C".into(),
-            },
-        ))
-        .unwrap()
-        .version;
-    c.execute(&req(
-        "register-D",
-        Action::HolderRegister {
-            token: dtoken.clone(),
-            registration_ref: "owned D".into(),
-        },
-    ))
-    .unwrap();
-    let race_v = c
-        .execute(&req(
-            "create-seal-race",
+            "create-race-doc",
             Action::Create {
-                doc_id: "seal-race".into(),
-                holder: Holder::Session(ctoken.clone()),
-                body_bytes: b"held during race".to_vec(),
+                doc_id: "race-doc".into(),
+                holder: Holder::Session(anchor.clone()),
+                body_bytes: b"shared concurrent body".to_vec(),
             },
         ))
-        .unwrap()
+        .await
+        .expect("create race-doc");
+
+    let mut pin_wins = 0usize;
+    let mut close_wins = 0usize;
+
+    for round in 0..24usize {
+        let racer = Token::new(&format!("racer-{round}"), "g1");
+        let hv = setup
+            .execute(&req(
+                &format!("reg-racer-{round}"),
+                Action::HolderRegister {
+                    token: racer.clone(),
+                    registration_ref: format!("reg-{round}"),
+                },
+            ))
+            .await
+            .expect("register racer")
+            .version;
+
+        let doc_ver = setup.document("race-doc").await.expect("doc").version;
+
+        let ep = env.endpoint();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let b1 = Arc::clone(&barrier);
+        let ep1 = ep.clone();
+        let r1 = racer.clone();
+        let t_pin = tokio::spawn(async move {
+            let client = Client::connect(&ep1).await.expect("pin client");
+            let core = ScratchpadsV2::with_default_namespace(
+                client,
+                Capacity::owned_pilot(16 * 1024 * 1024, 16 * 1024 * 1024, 64),
+            );
+            b1.wait().await;
+            core.execute(&req(
+                &format!("pin-racer-{round}"),
+                Action::Pin {
+                    doc_id: "race-doc".into(),
+                    expected: doc_ver,
+                    holder: Holder::Session(r1),
+                },
+            ))
+            .await
+        });
+
+        let b2 = Arc::clone(&barrier);
+        let r2 = racer.clone();
+        let t_close = tokio::spawn(async move {
+            let client = Client::connect(&ep).await.expect("close client");
+            let core = ScratchpadsV2::with_default_namespace(
+                client,
+                Capacity::owned_pilot(16 * 1024 * 1024, 16 * 1024 * 1024, 64),
+            );
+            b2.wait().await;
+            core.execute(&req(
+                &format!("close-racer-{round}"),
+                Action::HolderClose {
+                    token: r2,
+                    expected: hv,
+                    closure_ref: format!("close-witness-{round}"),
+                },
+            ))
+            .await
+        });
+
+        let (pin_res, close_res) = tokio::join!(t_pin, t_close);
+        let pin_res = pin_res.expect("pin join");
+        let close_res = close_res.expect("close join");
+
+        // HolderClose MUST always succeed (no competing close on racer).
+        assert!(close_res.is_ok(), "round {round}: close failed {close_res:?}");
+
+        let doc_after = setup.document("race-doc").await.expect("doc after");
+        let pin_present = doc_after
+            .record
+            .value
+            .pins
+            .iter()
+            .any(|p| p.holder == Holder::Session(racer.clone()));
+
+        match pin_res {
+            Ok(_) => {
+                // Pin committed STRICTLY BEFORE HolderClose (guarded holder open in same RocksDB tx).
+                assert!(pin_present, "round {round}: committed pin missing");
+                pin_wins += 1;
+            }
+            Err(Error::Conflict | Error::HolderClosed) => {
+                // RocksDB VersionGuard atomically rejected the pin; ZERO split-brain pin persisted!
+                assert!(
+                    !pin_present,
+                    "round {round}: split-brain! rejected pin left entry on doc"
+                );
+                let held = setup
+                    .list_held_by_holder(&Holder::Session(racer.clone()), None, 10)
+                    .await
+                    .expect("list held");
+                assert!(
+                    held.doc_ids.is_empty(),
+                    "round {round}: rejected pin leaked idx_edge"
+                );
+                close_wins += 1;
+            }
+            Err(other) => panic!("round {round}: unexpected pin error {other:?}"),
+        }
+    }
+
+    assert_eq!(pin_wins + close_wins, 24);
+
+    // Deterministic guard check: closing the sole bound session of an Alias rejects Create(Alias)!
+    let s_only = Token::new("alias-sole-session", "g1");
+    let sv = setup
+        .execute(&req(
+            "reg-sole",
+            Action::HolderRegister {
+                token: s_only.clone(),
+                registration_ref: "sole-reg".into(),
+            },
+        ))
+        .await
+        .expect("reg sole")
         .version;
-    c.execute(&req(
-        "close-C",
+    let alias_tok = Token::new("alias-race", "a1");
+    setup
+        .execute(&req(
+            "create-alias-race",
+            Action::AliasCreate {
+                token: alias_tok.clone(),
+                bound_sessions: vec![s_only.clone()],
+            },
+        ))
+        .await
+        .expect("create alias");
+    setup
+        .execute(&req(
+            "close-sole",
+            Action::HolderClose {
+                token: s_only,
+                expected: sv,
+                closure_ref: "sole-closed".into(),
+            },
+        ))
+        .await
+        .expect("close sole");
+
+    // Even before AliasReconcile runs, creating a doc under an alias whose bound sessions are all closed fails closed!
+    let err = setup
+        .execute(&req(
+            "create-under-closed-alias-member",
+            Action::Create {
+                doc_id: "never-created".into(),
+                holder: Holder::Alias(alias_tok),
+                body_bytes: b"must not persist".to_vec(),
+            },
+        ))
+        .await
+        .expect_err("must reject alias with no open bound session");
+    assert_eq!(err, Error::HolderClosed);
+    assert_eq!(setup.document("never-created").await, Err(Error::NotFound));
+}
+
+#[tokio::test]
+async fn large_binary_cas_blob_round_trip_and_tamper_fail_closed() {
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+
+    let h = Token::new("blob-owner", "g1");
+    let hv = core
+        .execute(&req(
+            "reg-blob-owner",
+            Action::HolderRegister {
+                token: h.clone(),
+                registration_ref: "blob-reg".into(),
+            },
+        ))
+        .await
+        .expect("register")
+        .version;
+
+    // 256 KiB arbitrary binary payload (4x larger than v1's 64 KiB cap!).
+    let body_v1: Vec<u8> = (0..(256 * 1024))
+        .map(|i: usize| ((i.wrapping_mul(37)) ^ (i >> 7)) as u8)
+        .collect();
+    assert!(body_v1.len() > MAX_BODY * 3);
+
+    let created = core
+        .execute(&req(
+            "create-big-bin",
+            Action::Create {
+                doc_id: "big-binary".into(),
+                holder: Holder::Session(h.clone()),
+                body_bytes: body_v1.clone(),
+            },
+        ))
+        .await
+        .expect("create >64KiB binary doc");
+
+    // Verify metadata stored in CF_KV is tiny (no JSON [u8] array inflation!).
+    let dk = document_key("big-binary").expect("dk");
+    let raw_kv = env
+        .storage
+        .get(DEFAULT_NAMESPACE, dk.as_bytes())
+        .expect("storage get")
+        .expect("exists");
+    assert!(
+        raw_kv.value.len() < 2048,
+        "CF_KV metadata bloated: {} bytes",
+        raw_kv.value.len()
+    );
+
+    // Hydrate full binary body and verify byte-exact equality.
+    let hydrated = core
+        .get_document_with_body("big-binary")
+        .await
+        .expect("hydrate v1");
+    assert_eq!(hydrated.body_bytes.as_deref(), Some(body_v1.as_slice()));
+    assert_eq!(hydrated.snapshot.record.value.body_len, body_v1.len() as u64);
+    assert_eq!(hydrated.snapshot.record.value.body_revision, 1);
+
+    // Update to a 320 KiB binary payload.
+    let body_v2: Vec<u8> = (0..(320 * 1024))
+        .map(|i: usize| ((i.wrapping_mul(131)) ^ 0xA5) as u8)
+        .collect();
+    let updated = core
+        .execute(&req(
+            "update-big-bin",
+            Action::Update {
+                doc_id: "big-binary".into(),
+                expected: created.version,
+                body_bytes: body_v2.clone(),
+            },
+        ))
+        .await
+        .expect("update 320KiB binary doc");
+
+    let hydrated2 = core
+        .get_document_with_body("big-binary")
+        .await
+        .expect("hydrate v2");
+    assert_eq!(hydrated2.body_bytes.as_deref(), Some(body_v2.as_slice()));
+    assert_eq!(hydrated2.snapshot.record.value.body_revision, 2);
+
+    // Tamper test 1: corrupt `body_len` in stored metadata -> fails closed with Error::Corrupt!
+    let orig_rec: Record<DocumentV2> = serde_json::from_slice(&raw_kv.value).expect("orig json");
+    let cur_raw = env
+        .storage
+        .get(DEFAULT_NAMESPACE, dk.as_bytes())
+        .expect("get cur")
+        .expect("cur");
+    let mut bad_len_rec: Record<DocumentV2> = serde_json::from_slice(&cur_raw.value).expect("cur json");
+    bad_len_rec.value.body_len = bad_len_rec.value.body_len.saturating_sub(1);
+    env.storage
+        .put(
+            DEFAULT_NAMESPACE,
+            dk.as_bytes(),
+            &serde_json::to_vec(&bad_len_rec).expect("enc"),
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
+        .expect("write tampered len");
+    assert_eq!(
+        core.get_document_with_body("big-binary").await,
+        Err(Error::Corrupt)
+    );
+
+    // Tamper test 2: point `body_sha256` to a nonexistent CAS digest -> fails closed with Error::Corrupt!
+    let mut missing_sha_rec = bad_len_rec.clone();
+    missing_sha_rec.value.body_len = body_v2.len() as u64;
+    missing_sha_rec.value.body_sha256 = Some("00".repeat(32));
+    env.storage
+        .put(
+            DEFAULT_NAMESPACE,
+            dk.as_bytes(),
+            &serde_json::to_vec(&missing_sha_rec).expect("enc"),
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
+        .expect("write missing sha");
+    assert_eq!(
+        core.get_document_with_body("big-binary").await,
+        Err(Error::Corrupt)
+    );
+
+    // Restore valid record, close holder, reconcile -> seals cleanly and clears body_sha256.
+    let _ = orig_rec;
+    let restored = env
+        .storage
+        .put(
+            DEFAULT_NAMESPACE,
+            dk.as_bytes(),
+            &cur_raw.value,
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
+        .expect("restore valid record");
+    assert!(restored.versions[0] > updated.version);
+
+    core.execute(&req(
+        "close-blob-owner",
         Action::HolderClose {
-            token: ctoken,
-            expected: cv,
-            closure_ref: "owner retirement C".into(),
+            token: h,
+            expected: hv,
+            closure_ref: "explicit-blob-owner-close".into(),
         },
     ))
-    .unwrap();
-    let barrier = Arc::new(Barrier::new(3));
-    let mut joins = Vec::new();
-    for i in 0..2 {
-        let p = pipe.clone();
-        let bar = barrier.clone();
-        let t = dtoken.clone();
-        joins.push(std::thread::spawn(move || {
-            let mut core = connect(&p);
-            bar.wait();
-            let action = if i == 0 {
-                Action::Pin {
-                    doc_id: "seal-race".into(),
-                    expected: race_v,
-                    holder: Holder::Session(t),
-                }
-            } else {
+    .await
+    .expect("close holder");
+
+    let sealed_out = core
+        .execute(&req(
+            "seal-big-bin",
+            Action::Reconcile {
+                doc_id: "big-binary".into(),
+                expected: restored.versions[0],
+            },
+        ))
+        .await
+        .expect("reconcile seal");
+    assert!(sealed_out.sealed);
+
+    let sealed_doc = core
+        .get_document_with_body("big-binary")
+        .await
+        .expect("read sealed");
+    assert!(sealed_doc.snapshot.record.value.sealed);
+    assert!(sealed_doc.snapshot.record.value.body_sha256.is_none());
+    assert_eq!(sealed_doc.snapshot.record.value.body_len, 0);
+    assert!(sealed_doc.body_bytes.is_none());
+}
+
+#[tokio::test]
+async fn idx_edge_list_held_by_holder_reconciliation_across_multi_holder_pins_and_unpins() {
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+
+    let h1 = Token::new("H1", "g1");
+    let h2 = Token::new("H2", "g1");
+    let h3 = Token::new("H3", "g1");
+    let mut h_vers = Vec::new();
+    for (i, tok) in [&h1, &h2, &h3].into_iter().enumerate() {
+        let out = core
+            .execute(&req(
+                &format!("reg-h{}", i + 1),
+                Action::HolderRegister {
+                    token: tok.clone(),
+                    registration_ref: format!("reg-{}", i + 1),
+                },
+            ))
+            .await
+            .expect("register holder");
+        h_vers.push(out.version);
+    }
+
+    // Create Alias A1 bound to [H1, H2].
+    let a1 = Token::new("A1", "ag1");
+    let a1_ver = core
+        .execute(&req(
+            "create-a1",
+            Action::AliasCreate {
+                token: a1.clone(),
+                bound_sessions: vec![h1.clone(), h2.clone()],
+            },
+        ))
+        .await
+        .expect("create alias")
+        .version;
+
+    // Verify O(degree) session -> alias edges.
+    let h1_aliases = core
+        .list_aliases_for_session(&h1, None, 10)
+        .await
+        .expect("h1 aliases");
+    assert_eq!(h1_aliases.aliases, vec![a1.clone()]);
+
+    // Create 3 documents:
+    // - doc-1: held by H1, H2
+    // - doc-2: held by H1, H2, A1
+    // - doc-3: held by H1, H3
+    let d1_v = core
+        .execute(&req(
+            "create-d1",
+            Action::Create {
+                doc_id: "doc-1".into(),
+                holder: Holder::Session(h1.clone()),
+                body_bytes: b"doc1".to_vec(),
+            },
+        ))
+        .await
+        .expect("create d1")
+        .version;
+    core.execute(&req(
+        "pin-d1-h2",
+        Action::Pin {
+            doc_id: "doc-1".into(),
+            expected: d1_v,
+            holder: Holder::Session(h2.clone()),
+        },
+    ))
+    .await
+    .expect("pin d1 h2");
+
+    let d2_v = core
+        .execute(&req(
+            "create-d2",
+            Action::Create {
+                doc_id: "doc-2".into(),
+                holder: Holder::Session(h1.clone()),
+                body_bytes: b"doc2".to_vec(),
+            },
+        ))
+        .await
+        .expect("create d2")
+        .version;
+    let d2_v = core
+        .execute(&req(
+            "pin-d2-h2",
+            Action::Pin {
+                doc_id: "doc-2".into(),
+                expected: d2_v,
+                holder: Holder::Session(h2.clone()),
+            },
+        ))
+        .await
+        .expect("pin d2 h2")
+        .version;
+    let d2_v = core
+        .execute(&req(
+            "pin-d2-a1",
+            Action::Pin {
+                doc_id: "doc-2".into(),
+                expected: d2_v,
+                holder: Holder::Alias(a1.clone()),
+            },
+        ))
+        .await
+        .expect("pin d2 a1")
+        .version;
+
+    let d3_v = core
+        .execute(&req(
+            "create-d3",
+            Action::Create {
+                doc_id: "doc-3".into(),
+                holder: Holder::Session(h1.clone()),
+                body_bytes: b"doc3".to_vec(),
+            },
+        ))
+        .await
+        .expect("create d3")
+        .version;
+    core.execute(&req(
+        "pin-d3-h3",
+        Action::Pin {
+            doc_id: "doc-3".into(),
+            expected: d3_v,
+            holder: Holder::Session(h3.clone()),
+        },
+    ))
+    .await
+    .expect("pin d3 h3");
+
+    // Paginate `list_held_by_holder(H1)` with limit=1 -> collects all 3 docs cleanly.
+    let mut h1_docs = BTreeSet::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let p = core
+            .list_held_by_holder(&Holder::Session(h1.clone()), cursor, 1)
+            .await
+            .expect("list H1 page");
+        pages += 1;
+        for d in p.doc_ids {
+            h1_docs.insert(d);
+        }
+        if !p.truncated {
+            break;
+        }
+        cursor = p.next_cursor;
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        h1_docs,
+        ["doc-1", "doc-2", "doc-3"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+
+    // Explicit Unpin of H2 from doc-2 atomically retracts H2's edge for doc-2.
+    core.execute(&req(
+        "unpin-d2-h2",
+        Action::Unpin {
+            doc_id: "doc-2".into(),
+            expected: d2_v,
+            holder: Holder::Session(h2.clone()),
+            closure_ref: "explicit-unpin-h2".into(),
+        },
+    ))
+    .await
+    .expect("unpin d2 h2");
+
+    let h2_held = core
+        .list_held_by_holder(&Holder::Session(h2.clone()), None, 10)
+        .await
+        .expect("list H2");
+    assert_eq!(h2_held.doc_ids, vec!["doc-1".to_owned()]);
+
+    // Close H1, then use O(degree) `list_held_by_holder(H1)` to reconcile every doc held by H1!
+    core.execute(&req(
+        "close-h1",
+        Action::HolderClose {
+            token: h1.clone(),
+            expected: h_vers[0],
+            closure_ref: "h1-closed".into(),
+        },
+    ))
+    .await
+    .expect("close H1");
+
+    let to_reconcile = core
+        .list_held_by_holder(&Holder::Session(h1.clone()), None, 10)
+        .await
+        .expect("enumerate H1 docs");
+    assert_eq!(to_reconcile.doc_ids.len(), 3);
+
+    for doc_id in &to_reconcile.doc_ids {
+        let cur_v = core.document(doc_id).await.expect("doc").version;
+        let out = core
+            .execute(&req(
+                &format!("reconcile-after-h1-{doc_id}"),
                 Action::Reconcile {
-                    doc_id: "seal-race".into(),
-                    expected: race_v,
-                }
-            };
-            core.execute(&req(&format!("seal-race-{i}"), action))
-        }));
+                    doc_id: doc_id.clone(),
+                    expected: cur_v,
+                },
+            ))
+            .await
+            .expect("reconcile");
+        // Every doc still has another open holder (H2, A1, or H3), so NONE may seal!
+        assert!(!out.sealed, "{doc_id} sealed prematurely");
     }
-    barrier.wait();
-    let seal_outcomes: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
-    assert_eq!(seal_outcomes.iter().filter(|r| r.is_ok()).count(), 1);
-    let race_doc = c.document("seal-race").unwrap().record.value;
-    if seal_outcomes[0].is_ok() {
-        assert!(!race_doc.sealed);
-        assert!(race_doc.body_bytes.is_some());
-    } else {
-        assert!(race_doc.sealed);
-        assert!(race_doc.body_bytes.is_none());
+
+    // H1 now has ZERO reverse edges remaining!
+    let h1_after = core
+        .list_held_by_holder(&Holder::Session(h1.clone()), None, 10)
+        .await
+        .expect("H1 empty");
+    assert!(h1_after.doc_ids.is_empty());
+
+    // Close H2 -> reconcile A1 -> reconcile doc-1 and doc-2 -> both seal & retract all edges!
+    core.execute(&req(
+        "close-h2",
+        Action::HolderClose {
+            token: h2.clone(),
+            expected: h_vers[1],
+            closure_ref: "h2-closed".into(),
+        },
+    ))
+    .await
+    .expect("close H2");
+    core.execute(&req(
+        "reconcile-a1",
+        Action::AliasReconcile {
+            token: a1.clone(),
+            expected: a1_ver,
+        },
+    ))
+    .await
+    .expect("reconcile A1");
+    assert!(core
+        .list_aliases_for_session(&h1, None, 10)
+        .await
+        .expect("h1 aliases empty")
+        .aliases
+        .is_empty());
+
+    for doc_id in ["doc-1", "doc-2"] {
+        let cur_v = core.document(doc_id).await.expect("doc").version;
+        let out = core
+            .execute(&req(
+                &format!("seal-{doc_id}"),
+                Action::Reconcile {
+                    doc_id: doc_id.into(),
+                    expected: cur_v,
+                },
+            ))
+            .await
+            .expect("seal doc");
+        assert!(out.sealed, "{doc_id} must seal once all holders closed");
     }
-    // A separate owned native scratch fixture remains byte-identical after all holder closure.
-    // The core/CLI cannot name or traverse a scratchpad root; the only file read was note above.
-    let report = serde_json::json!({"server_source":"767e078aebf2f584e464c6e87bf296267125e3cc",
-        "contract_sha256":contract_digest(),"epoch_before":epoch,"epoch_after":new_epoch,
-        "receiver":"scratch CLI process and independently connected Rust API",
-        "source_note_sha256":source_hash,"source_note_unchanged":true,
-        "server_binary_sha256":std::env::var("SCRATCH_TEST_SERVER_SHA256").unwrap(),
-        "post_seal_original_body_retained_in_completed_intent":true,
-        "successful_update_exact_bytes_and_revision_checked":true,
-        "alias_bind_after_A_closed_B_open_succeeded":true,
-        "alias_late_bind_after_all_previous_closed_refused_without_alias_change":true,
-        "created_version":dv,"pre_restart_version":before_restart.version,
-        "sealed_version":final_read["version"],"actual_race":format!("{outcomes:?}"),
-        "actual_final_holder_pin_seal_race":format!("{seal_outcomes:?}"),
-        "reaper_coverage":"absent; exact-ID explicit operations only","installed_acceptance":false});
-    fs::write(
-        root.join("receiving.json"),
-        serde_json::to_vec_pretty(&report).unwrap(),
-    )
-    .unwrap();
-    println!("{}", serde_json::to_string(&report).unwrap());
-    println!("receiving evidence: {}", root.display());
+    assert!(core
+        .list_held_by_holder(&Holder::Alias(a1), None, 10)
+        .await
+        .expect("A1 empty")
+        .doc_ids
+        .is_empty());
+
+    // doc-3 is still held by H3 and remains unsealed!
+    assert_eq!(
+        core.list_held_by_holder(&Holder::Session(h3), None, 10)
+            .await
+            .expect("H3 held")
+            .doc_ids,
+        vec!["doc-3".to_owned()]
+    );
+    assert!(!core.document("doc-3").await.expect("doc-3").record.value.sealed);
 }
 
-#[test]
-fn physical_sdk_lost_reply_incomplete_intent_recovers_across_resident_epoch_without_document_resend() {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("var").join(format!("uncertain-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    let pipe = format!(r"\\.\pipe\scratch-uncertain-{}-{stamp}", std::process::id());
-    let mut s = server(&root, &pipe, 1);
-    let armed = Arc::new(AtomicBool::new(false)); let dropped = Arc::new(AtomicBool::new(false));
-    let until = Instant::now() + Duration::from_secs(5);
-    let file = loop {
-        match fs::OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(0x40000000).open(&pipe) {
-            Ok(file) => break file,
-            Err(e) if matches!(e.raw_os_error(), Some(2 | 231)) && Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
-            Err(e) => panic!("owned fixture pipe open: {e}"),
-        }
-    };
-    let transport = DropReply { pipe: Pipe::new(file, 5000), armed: armed.clone(), dropped: dropped.clone() };
-    let client = Client::handshake(transport, Options::new("uncertain-receiver", 2*1048576), Instant::now() + Duration::from_secs(5)).unwrap();
-    let old_epoch = client.negotiated().epoch;
-    let mut c = Core::new(CutDocumentReply { inner: Resident::new(client, Duration::from_secs(5)), armed, cut_once: true }, Capacity::owned_pilot(8*1048576,8*1048576,64), &contract_digest()).unwrap();
-    let token = Token::new("uncertain-holder", "g1");
-    c.execute(&req("uncertain-register", Action::HolderRegister { token: token.clone(), registration_ref: "owned explicit holder".into() })).unwrap();
-    let request = req("uncertain-create", Action::Create { doc_id: "uncertain-note".into(), holder: Holder::Session(token), body_bytes: vec![0,1,128,255] });
-    assert!(matches!(c.execute(&request), Err(Error::Uncertain(_))));
-    assert!(dropped.load(Ordering::SeqCst));
-    assert!(!c.backend.inner.client.is_usable());
-    drop(c);
-    let mut check = connect(&pipe);
-    let applied = check.document("uncertain-note").unwrap();
-    assert_eq!(applied.record.value.body_bytes, Some(vec![0,1,128,255]));
-    assert!(!check.intent("uncertain-create").unwrap().record.value.completed);
-    drop(check);
-    s.child.kill().unwrap(); s.child.wait().unwrap(); drop(s);
-    let _s2 = server(&root, &pipe, 2);
-    let c = connect(&pipe); let new_epoch = c.backend.client.negotiated().epoch;
-    assert_ne!(old_epoch, new_epoch);
-    let mut recovered = Core::new(CountDocumentCas { inner: c.backend, document_cas: 0, total_cas: 0 }, c.capacity, &contract_digest()).unwrap();
-    assert_eq!(recovered.execute(&request).unwrap().version, applied.version);
-    assert_eq!(recovered.document("uncertain-note").unwrap(), applied);
-    assert!(recovered.intent("uncertain-create").unwrap().record.value.completed);
-    assert_eq!(recovered.backend.document_cas, 0);
-    assert_eq!(recovered.execute(&request).unwrap().version, applied.version);
-    assert_eq!(recovered.backend.document_cas, 0);
-    let report = serde_json::json!({"injection":"consumed real reply prefix then returned timeout to shared SDK", "old_connection_unusable":true,
-        "old_epoch":old_epoch,"new_epoch":new_epoch,"document_version":applied.version,"body_revision":applied.record.value.body_revision,
-        "incomplete_intent_before_restart":true,"completed_after_recovery":true,"recovery_document_cas_calls":recovered.backend.document_cas,
-        "server_binary_sha256":std::env::var("SCRATCH_TEST_SERVER_SHA256").unwrap(),"contract_sha256":contract_digest(),"elapsed_dedup_expiry_test":false});
-    fs::write(root.join("receiving.json"),serde_json::to_vec_pretty(&report).unwrap()).unwrap();
-    println!("{}",serde_json::to_string(&report).unwrap()); println!("uncertain receiving evidence: {}",root.display());
+#[tokio::test]
+async fn explicit_retention_of_idle_and_unknown_unsealed_holds_invariant() {
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+
+    let idle_tok = Token::new("idle-session", "g1");
+    core.execute(&req(
+        "reg-idle",
+        Action::HolderRegister {
+            token: idle_tok.clone(),
+            registration_ref: "idle-reg".into(),
+        },
+    ))
+    .await
+    .expect("register idle");
+
+    let payload = b"critical unsealed scratchpad owned by idle session".to_vec();
+    let created = core
+        .execute(&req(
+            "create-idle-doc",
+            Action::Create {
+                doc_id: "idle-doc".into(),
+                holder: Holder::Session(idle_tok.clone()),
+                body_bytes: payload.clone(),
+            },
+        ))
+        .await
+        .expect("create idle-doc");
+
+    // Simulate idle duration + repeated reconciliations: MUST NEVER expire or seal!
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    for i in 0..3 {
+        let out = core
+            .execute(&req(
+                &format!("idle-reconcile-{i}"),
+                Action::Reconcile {
+                    doc_id: "idle-doc".into(),
+                    expected: created.version,
+                },
+            ))
+            .await
+            .expect("idle reconcile");
+        assert!(!out.sealed);
+        assert_eq!(out.version, created.version);
+    }
+
+    let hydrated = core
+        .get_document_with_body("idle-doc")
+        .await
+        .expect("hydrate idle");
+    assert!(!hydrated.snapshot.record.value.sealed);
+    assert_eq!(hydrated.body_bytes.as_deref(), Some(payload.as_slice()));
+
+    // Even if the holder record goes missing (UnknownHolder), Reconcile MUST retain the doc unsealed!
+    let hk = format!(
+        "holder/{}-{}/{}-{}",
+        idle_tok.id.len(),
+        idle_tok
+            .id
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        idle_tok.generation.len(),
+        idle_tok
+            .generation
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    env.storage
+        .remove(DEFAULT_NAMESPACE, hk.as_bytes(), Ack::Flush, ExpectedVersion::Any)
+        .expect("simulate missing holder record");
+    assert_eq!(core.holder(&idle_tok).await, Err(Error::UnknownHolder));
+
+    let after_unknown = core
+        .execute(&req(
+            "reconcile-unknown-holder",
+            Action::Reconcile {
+                doc_id: "idle-doc".into(),
+                expected: created.version,
+            },
+        ))
+        .await
+        .expect("reconcile with unknown holder");
+    assert!(
+        !after_unknown.sealed,
+        "UnknownHolder MUST NEVER seal or delete an unsealed scratchpad!"
+    );
+    assert_eq!(
+        core.get_document_with_body("idle-doc")
+            .await
+            .expect("still readable")
+            .body_bytes
+            .as_deref(),
+        Some(payload.as_slice())
+    );
 }
 
-#[test]
-fn near_limit_escaped_holds_close_with_exact_evidence_and_restart_readback() {
-    let mut expected_pins = Vec::new();
-    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("var").join(format!("dense-{}-{stamp}",std::process::id()));
-    fs::create_dir_all(&root).unwrap(); let pipe=format!(r"\\.\pipe\scratch-dense-{}-{stamp}",std::process::id());
-    let mut server1=server(&root,&pipe,1); let initial=connect(&pipe);let epoch1=initial.backend.client.negotiated().epoch;
-    let mut c=Core::new(CountDocumentCas{inner:initial.backend,document_cas:0,total_cas:0},initial.capacity,&contract_digest()).unwrap();
-    let mut admitted=Vec::new();let mut refused=false;
-    for i in 0..90 {
-        let t=Token::new(&format!("{i:03}{}","\0".repeat(197)),&"\0".repeat(200));
-        c.execute(&req(&format!("dense-holder-{i}"),Action::HolderRegister{token:t.clone(),registration_ref:"owned dense registration".into()})).unwrap();
-        let action=if i==0 {Action::Create{doc_id:"dense-note".into(),holder:Holder::Session(t.clone()),body_bytes:vec![255;MAX_BODY]}}
-            else {Action::Pin{doc_id:"dense-note".into(),expected:c.document("dense-note").unwrap().version,holder:Holder::Session(t.clone())}};
-        let op=format!("dense-pin-{i}");let before=c.document("dense-note").ok();let count=c.backend.total_cas;let allowance=c.capacity.remaining().unwrap();
-        let request = req(&op, action);
-        let pin = expected_pin(&request);
-        match c.execute(&request) {
-            Ok(_) => { admitted.push(t); expected_pins.push(pin); },
-            Err(Error::Capacity) => {
-                assert!(i>0);assert_eq!(c.document("dense-note").ok(),before);assert_eq!(c.intent(&op),Err(Error::NotFound));
-                assert_eq!(count,c.backend.total_cas);assert_eq!(allowance,c.capacity.remaining().unwrap());refused=true;break;
-            }
-            Err(e) => panic!("dense native admission: {e:?}"),
-        }
-    }
-    assert!(refused && admitted.len()>1);
-    assert!(associations_match(&c.document("dense-note").unwrap().record.value.pins, &expected_pins));
-    let witness="\0".repeat(200);
-    for (i,t) in admitted.iter().enumerate().take(admitted.len()-1) {
-        let expected=c.holder(t).unwrap().version;
-        c.execute(&req(&format!("dense-close-{i}"),Action::HolderClose{token:t.clone(),expected,closure_ref:witness.clone()})).unwrap();
-        expected_pins[i].closure_ref = Some(witness.clone());
-    }
-    let expected=c.document("dense-note").unwrap().version;
-    assert!(!c.execute(&req("dense-partial",Action::Reconcile{doc_id:"dense-note".into(),expected})).unwrap().sealed);
-    let partial=c.document("dense-note").unwrap();assert_eq!(partial.record.value.body_bytes,Some(vec![255;MAX_BODY]));
-    assert!(associations_match(&partial.record.value.pins, &expected_pins));
-    assert_eq!(expected_pins.last().unwrap().closure_ref, None);
-    let partial_bytes=serde_json::to_vec(&partial.record).unwrap().len();assert!(partial_bytes<=MAX_RECORD);
-    let mut metadata=partial.record.clone();metadata.value.body_bytes=None;
-    let metadata_bytes=serde_json::to_vec(&metadata).unwrap().len();assert!(metadata_bytes<=MAX_METADATA);
-    let allowance=c.capacity.clone();drop(c);server1.child.kill().unwrap();server1.child.wait().unwrap();drop(server1);
-    let mut server2=server(&root,&pipe,2);let next=connect(&pipe);let epoch2=next.backend.client.negotiated().epoch;assert_ne!(epoch1,epoch2);
-    let mut c=Core::new(next.backend,allowance,&contract_digest()).unwrap();assert_eq!(c.document("dense-note").unwrap(),partial);
-    assert!(associations_match(&c.document("dense-note").unwrap().record.value.pins, &expected_pins));
-    let last=admitted.last().unwrap();let expected=c.holder(last).unwrap().version;
-    c.execute(&req("dense-final-holder-close",Action::HolderClose{token:last.clone(),expected,closure_ref:witness.clone()})).unwrap();
-    expected_pins.last_mut().unwrap().closure_ref = Some(witness.clone());
-    let expected=c.document("dense-note").unwrap().version;
-    assert!(c.execute(&req(&"\0".repeat(200),Action::Reconcile{doc_id:"dense-note".into(),expected})).unwrap().sealed);
-    let sealed=c.document("dense-note").unwrap();assert!(sealed.record.value.body_bytes.is_none());
-    assert!(associations_match(&sealed.record.value.pins, &expected_pins));
-    // Synthetic oracle control: a collapsed-token copy must fail independently.
-    let mut collapsed = sealed.record.value.pins.clone();
-    collapsed[1].holder = collapsed[0].holder.clone();
-    assert!(!associations_match(&collapsed, &expected_pins));
-    let sealed_bytes=serde_json::to_vec(&sealed.record).unwrap().len();assert!(sealed_bytes<=MAX_METADATA);
-    drop(c);server2.child.kill().unwrap();server2.child.wait().unwrap();drop(server2);
-    let _server3=server(&root,&pipe,3);let mut final_reader=connect(&pipe);let epoch3=final_reader.backend.client.negotiated().epoch;assert_ne!(epoch2,epoch3);
-    assert_eq!(final_reader.document("dense-note").unwrap(),sealed);
-    assert!(associations_match(&final_reader.document("dense-note").unwrap().record.value.pins, &expected_pins));
-    let report=serde_json::json!({"admitted_pins":admitted.len(),"unsafe_growth_refused_without_document_intent_cas_or_allowance_change":true,
-        "partial_record_bytes":partial_bytes,"partial_metadata_bytes":metadata_bytes,"sealed_record_bytes":sealed_bytes,
-        "partial_body_retained":true,"exact_200_nul_closure_references_retained":true,"maximal_200_byte_operation_id":true,
-        "partial_restart_readback":true,"seal_restart_readback":true,"epochs":[epoch1,epoch2,epoch3],
-        "independent_issued_request_associations_at_open_partial_seal_and_restarts":true,
-        "synthetic_collapsed_token_oracle_control_rejected":true,
-        "server_binary_sha256":std::env::var("SCRATCH_TEST_SERVER_SHA256").unwrap(),"contract_sha256":contract_digest(),"installed_acceptance":false});
-    fs::write(root.join("receiving.json"),serde_json::to_vec_pretty(&report).unwrap()).unwrap();
-    println!("{}",serde_json::to_string(&report).unwrap());println!("dense receiving evidence: {}",root.display());
+#[tokio::test]
+async fn capacity_refusal_writes_zero_cas_blobs_on_create_and_update() {
+    use sha2::{Digest, Sha256};
+
+    let env = TestEnv::start().await;
+    let admin = env.connect().await;
+
+    let h = Token::new("cap-holder", "g1");
+    admin
+        .execute(&req(
+            "reg-cap-holder",
+            Action::HolderRegister {
+                token: h.clone(),
+                registration_ref: "cap-reg".into(),
+            },
+        ))
+        .await
+        .expect("register holder");
+
+    // 1. Default zero-allowance Capacity refuses Create BEFORE writing any CF_BLOB!
+    let zero_client = Client::connect(&env.endpoint()).await.expect("connect");
+    let zero_core = ScratchpadsV2::with_default_namespace(zero_client, Capacity::default());
+
+    let create_payload = b"unique-create-payload-must-never-hit-cf-blob".to_vec();
+    let create_sha: [u8; 32] = Sha256::digest(&create_payload).into();
+    let create_err = zero_core
+        .execute(&req(
+            "refused-create",
+            Action::Create {
+                doc_id: "refused-doc".into(),
+                holder: Holder::Session(h.clone()),
+                body_bytes: create_payload,
+            },
+        ))
+        .await
+        .expect_err("default capacity must refuse Create");
+    assert_eq!(create_err, Error::Capacity);
+    assert!(
+        !env.storage
+            .has_cas_blob(DEFAULT_NAMESPACE, &create_sha)
+            .expect("has_cas_blob"),
+        "refused Create leaked CAS blob into CF_BLOB"
+    );
+
+    // 2. Create a valid doc with admin, then refuse Update under zero-allowance Capacity BEFORE writing CF_BLOB!
+    let created = admin
+        .execute(&req(
+            "valid-create",
+            Action::Create {
+                doc_id: "valid-doc".into(),
+                holder: Holder::Session(h),
+                body_bytes: b"initial".to_vec(),
+            },
+        ))
+        .await
+        .expect("valid create");
+
+    let update_payload = b"unique-update-payload-must-never-hit-cf-blob".to_vec();
+    let update_sha: [u8; 32] = Sha256::digest(&update_payload).into();
+    let update_err = zero_core
+        .execute(&req(
+            "refused-update",
+            Action::Update {
+                doc_id: "valid-doc".into(),
+                expected: created.version,
+                body_bytes: update_payload,
+            },
+        ))
+        .await
+        .expect_err("default capacity must refuse Update");
+    assert_eq!(update_err, Error::Capacity);
+    assert!(
+        !env.storage
+            .has_cas_blob(DEFAULT_NAMESPACE, &update_sha)
+            .expect("has_cas_blob"),
+        "refused Update leaked CAS blob into CF_BLOB"
+    );
 }

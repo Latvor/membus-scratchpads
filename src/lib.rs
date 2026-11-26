@@ -1,6 +1,7 @@
 //! Exact-ID scratch documents. Only explicit owner closure witnesses can end holds.
-//! The resident adapter uses the shared SDK; this crate never opens backing state.
-pub mod resident;
+//! The v2 resident adapter (`v2_resident`) builds directly on `membus` v2 atomic
+//! transactions, `CF_BLOB` CAS bodies, and `idx_edge` reverse holder-to-document edges.
+pub mod v2_resident;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -48,10 +49,10 @@ pub fn digest(bytes: &[u8]) -> String {
 pub fn contract_digest() -> String {
     digest(CONTRACT)
 }
-fn json<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+pub(crate) fn json<T: Serialize>(v: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(|_| Error::Corrupt)
 }
-fn identifier(s: &str) -> Result<()> {
+pub(crate) fn identifier(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > MAX_ID_BYTES {
         Err(Error::Invalid(
             "ID/claim/reference must contain 1..200 UTF-8 bytes".into(),
@@ -95,11 +96,11 @@ impl Token {
             generation: generation.into(),
         }
     }
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         identifier(&self.id)?;
         identifier(&self.generation)
     }
-    fn key(&self, kind: &str) -> Result<String> {
+    pub(crate) fn key(&self, kind: &str) -> Result<String> {
         self.validate()?;
         key(kind, &[&self.id, &self.generation])
     }
@@ -111,7 +112,7 @@ pub enum Holder {
     Alias(Token),
 }
 impl Holder {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Session(t) | Self::Alias(t) => t.validate(),
         }
@@ -281,7 +282,7 @@ impl Capacity {
         let a = self.0.lock().map_err(|_| Error::Capacity)?;
         Ok((a.growth, a.closure, a.keys))
     }
-    fn charge(&self, bytes: usize, new_key: bool, closure: bool) -> Result<()> {
+    pub(crate) fn charge(&self, bytes: usize, new_key: bool, closure: bool) -> Result<()> {
         let mut a = self.0.lock().map_err(|_| Error::Capacity)?;
         // Includes the body-sized rewrite plus conservative KV framing/key allowance.
         let cost = bytes as u64 + 4096;
@@ -332,6 +333,7 @@ impl<B: Backend> Core<B> {
         }
         Ok(Some(Snapshot { version, record }))
     }
+    #[allow(clippy::too_many_arguments)]
     fn put<T: Serialize>(
         &mut self,
         k: &str,

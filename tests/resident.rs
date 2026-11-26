@@ -440,7 +440,7 @@ fn receiving_cli_shared_sdk_concurrent_cas_explicit_closure_and_restart() {
     }
     // A separate owned native scratch fixture remains byte-identical after all holder closure.
     // The core/CLI cannot name or traverse a scratchpad root; the only file read was note above.
-    let report = serde_json::json!({"server_source":"6ddda67ad9558282b2c76a14181acf24ed42fdee",
+    let report = serde_json::json!({"server_source":"767e078aebf2f584e464c6e87bf296267125e3cc",
         "contract_sha256":contract_digest(),"epoch_before":epoch,"epoch_after":new_epoch,
         "receiver":"scratch CLI process and independently connected Rust API",
         "source_note_sha256":source_hash,"source_note_unchanged":true,

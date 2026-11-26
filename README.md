@@ -9,7 +9,7 @@ The implemented scope is exact-ID document create/get/status/update, session
 holder register/close, scratch sharing alias create/bind/unbind/close, document
 pin/unpin, known-intent reconciliation and explicit document/alias closure
 reconciliation. All mutations use flush CAS through the shared Rust client,
-pinned to `6ddda67ad9558282b2c76a14181acf24ed42fdee`. No resident store is opened
+pinned to `767e078aebf2f584e464c6e87bf296267125e3cc`. No resident store is opened
 inside the caller. Existing native folders remain owner artifacts.
 
 Sealing clears the document's body field. Its completed create intent retains the

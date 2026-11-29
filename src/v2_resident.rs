@@ -855,7 +855,87 @@ impl ScratchpadsV2 {
             .await
     }
 
-    /// Execute any scratchpad [`Request`] atomically against `membus` v2 (`Ack::Flush`).
+    async fn update_document(
+        &self,
+        req: &Request,
+        doc_id: &str,
+        expected: u64,
+        body_bytes: &[u8],
+    ) -> Result<Outcome> {
+        if body_bytes.len() > MAX_BODY_V2 {
+            return Err(Error::Capacity);
+        }
+        let s = self.document(doc_id).await?;
+        if s.record.value.owner_claim != req.caller {
+            return Err(Error::Unauthorized);
+        }
+        let receipt_key =
+            format!("update/{}", digest(&json(&(doc_id, &req.op_id))?)).into_bytes();
+        let payload = digest(&json(req)?).into_bytes();
+        if let Some(outcome) = self.replay_update(&receipt_key, &payload).await? {
+            return Ok(outcome);
+        }
+        if self.replay(&s, req)? {
+            return Ok(Self::outcome(s.version, s.record.value.sealed));
+        }
+        Self::expect(s.version, expected)?;
+        if s.record.value.sealed {
+            return Err(Error::DocumentGone);
+        }
+        // A losing metadata CAS may still leave the flushed body in the resident.
+        let local_sha: [u8; 32] = Sha256::digest(body_bytes).into();
+        let mut v = s.record.value.clone();
+        v.body_sha256 = Some(format_sha256_hex(&local_sha));
+        v.body_len = body_bytes.len() as u64;
+        v.body_revision = v.body_revision.checked_add(1).ok_or(Error::Capacity)?;
+        let edges = build_doc_edges(&v)?;
+        let encoded = Self::encode_record("document", Some(&s), &v, req)?;
+        self.capacity.charge(
+            encoded
+                .len()
+                .saturating_add(body_bytes.len())
+                .saturating_add(receipt_key.len() + payload.len() + 4096),
+            true,
+            false,
+        )?;
+        let persisted_sha = self
+            .client
+            .put_cas_blob(&self.namespace, body_bytes, Ack::Flush)
+            .await
+            .map_err(map_membus_err)?;
+        if persisted_sha != local_sha {
+            return Err(Error::Corrupt);
+        }
+        #[cfg(test)]
+        if let Ok((flushed, resume)) = UPDATE_PAUSE.try_with(|p| (p.0.clone(), p.1.clone()))
+        {
+            flushed.notify_one();
+            resume.notified().await;
+        }
+        let result = self
+            .commit_encoded_bytes(
+                &document_key(doc_id)?,
+                ExpectedVersion::Version(s.version),
+                encoded,
+                Vec::new(),
+                Some(edges),
+                Some((receipt_key.clone(), payload.clone())),
+            )
+            .await;
+        match result {
+            Ok(version) => Ok(Self::outcome(version, false)),
+            Err(Error::Conflict) => self
+                .replay_update(&receipt_key, &payload)
+                .await?
+                .ok_or(Error::Conflict),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Execute a scratchpad request with flushed metadata and guarded state transitions.
+    ///
+    /// Body writes can precede metadata publication. An update commits its receipt
+    /// and document revision together, so retries can recover the original outcome.
     pub async fn execute(&self, req: &Request) -> Result<Outcome> {
         identifier(&req.op_id)?;
         identifier(&req.caller)?;
@@ -1161,76 +1241,7 @@ impl ScratchpadsV2 {
                 doc_id,
                 expected,
                 body_bytes,
-            } => {
-                if body_bytes.len() > MAX_BODY_V2 {
-                    return Err(Error::Capacity);
-                }
-                let s = self.document(doc_id).await?;
-                if s.record.value.owner_claim != req.caller {
-                    return Err(Error::Unauthorized);
-                }
-                let receipt_key =
-                    format!("update/{}", digest(&json(&(doc_id, &req.op_id))?)).into_bytes();
-                let payload = digest(&json(req)?).into_bytes();
-                if let Some(outcome) = self.replay_update(&receipt_key, &payload).await? {
-                    return Ok(outcome);
-                }
-                if self.replay(&s, req)? {
-                    return Ok(Self::outcome(s.version, s.record.value.sealed));
-                }
-                Self::expect(s.version, *expected)?;
-                if s.record.value.sealed {
-                    return Err(Error::DocumentGone);
-                }
-                // Pre-validate metadata encoding AND charge capacity BEFORE writing CF_BLOB!
-                let local_sha: [u8; 32] = Sha256::digest(body_bytes).into();
-                let mut v = s.record.value.clone();
-                v.body_sha256 = Some(format_sha256_hex(&local_sha));
-                v.body_len = body_bytes.len() as u64;
-                v.body_revision = v.body_revision.checked_add(1).ok_or(Error::Capacity)?;
-                let edges = build_doc_edges(&v)?;
-                let encoded = Self::encode_record("document", Some(&s), &v, req)?;
-                self.capacity.charge(
-                    encoded
-                        .len()
-                        .saturating_add(body_bytes.len())
-                        .saturating_add(receipt_key.len() + payload.len() + 4096),
-                    true,
-                    false,
-                )?;
-                let persisted_sha = self
-                    .client
-                    .put_cas_blob(&self.namespace, body_bytes, Ack::Flush)
-                    .await
-                    .map_err(map_membus_err)?;
-                if persisted_sha != local_sha {
-                    return Err(Error::Corrupt);
-                }
-                #[cfg(test)]
-                if let Ok((flushed, resume)) = UPDATE_PAUSE.try_with(|p| (p.0.clone(), p.1.clone()))
-                {
-                    flushed.notify_one();
-                    resume.notified().await;
-                }
-                let result = self
-                    .commit_encoded_bytes(
-                        &document_key(doc_id)?,
-                        ExpectedVersion::Version(s.version),
-                        encoded,
-                        Vec::new(),
-                        Some(edges),
-                        Some((receipt_key.clone(), payload.clone())),
-                    )
-                    .await;
-                match result {
-                    Ok(version) => Ok(Self::outcome(version, false)),
-                    Err(Error::Conflict) => self
-                        .replay_update(&receipt_key, &payload)
-                        .await?
-                        .ok_or(Error::Conflict),
-                    Err(error) => Err(error),
-                }
-            }
+            } => self.update_document(req, doc_id, *expected, body_bytes).await,
             Action::Unpin {
                 doc_id,
                 expected,

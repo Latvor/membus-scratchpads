@@ -118,6 +118,54 @@ async fn delayed_update_replay_returns_original_receipt_and_keeps_later_body() {
 }
 
 #[tokio::test]
+async fn closing_a_prior_holder_generation_leaves_the_new_generation_open() {
+    let env = TestEnv::start().await;
+    let first = env.connect().await;
+    let second = env.connect().await;
+    let old = Token::new("session", "old");
+    let new = Token::new("session", "new");
+    let register = |op, token: &Token| {
+        req(op, Action::HolderRegister {
+            token: token.clone(),
+            registration_ref: "registered".into(),
+        })
+    };
+    let old_version = first.execute(&register("register-old", &old)).await.unwrap().version;
+    let new_version = second.execute(&register("register-new", &new)).await.unwrap().version;
+    let close = |op, token: &Token, expected| {
+        req(op, Action::HolderClose {
+            token: token.clone(),
+            expected,
+            closure_ref: "holder-closed".into(),
+        })
+    };
+    let unknown = Token::new("session", "unknown");
+    assert_eq!(
+        first.execute(&close("unknown-close", &unknown, old_version)).await,
+        Err(Error::UnknownHolder)
+    );
+    let finished = first.execute(&close("close-old", &old, old_version)).await.unwrap();
+    assert_eq!(
+        second.execute(&close("stale-close", &old, old_version)).await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        second.execute(&close("close-old", &old, old_version)).await.unwrap().version,
+        finished.version
+    );
+    let create = |op: &str, token| {
+        req(op, Action::Create {
+            doc_id: op.into(),
+            holder: Holder::Session(token),
+            body_bytes: vec![1],
+        })
+    };
+    assert_eq!(first.execute(&create("old-note", old)).await, Err(Error::HolderClosed));
+    assert_eq!(second.holder(&new).await.unwrap().version, new_version);
+    assert!(second.execute(&create("new-note", new)).await.is_ok());
+}
+
+#[tokio::test]
 async fn concurrent_holder_edge_insert_requires_pagination_restart() {
     let env = TestEnv::start().await;
     let reader = env.connect().await;

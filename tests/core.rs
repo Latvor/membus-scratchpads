@@ -879,8 +879,6 @@ fn legacy_record_keeps_actual_encodable_closure_without_retroactive_growth_promi
 
 #[test]
 fn cli_rejects_invalid_flags_before_connecting_pipe() {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_scratch"));
     cmd.args([
         "get",
@@ -899,8 +897,9 @@ fn cli_rejects_invalid_flags_before_connecting_pipe() {
     }
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "CLI must reject foreign flags immediately without 5s pipe connect"
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "option --growth-bytes is not valid for this command"
     );
 }

@@ -30,12 +30,21 @@ Built directly on `membus` v2 (`195d00d53d5a2231ab75d08911e214d2ab56bf2b`):
   with native SHA-256 verification and readback length/digest checks, eliminating
   v1's 4x JSON `[u8]` integer-array inflation and 64 KiB cap. Document metadata
   records `body_sha256` and `body_len`, failing closed with `Error::Corrupt` on
-  tamper or missing blobs.
+  tamper or missing blobs. A body flush precedes the guarded metadata commit.
+  A losing metadata write can leave a CAS body resident and its attempt charged.
+  The pinned Membus API provides no reference-aware reclamation for these bodies.
+- **Durable Update Replay:** New updates store a digest-only receipt alongside
+  the document and its index changes in the same transaction. Replaying the
+  same document, operation ID, and payload returns the original version even
+  after another update. New updates use one new-key allowance for the receipt.
+  Records written before receipt support retain their last-operation replay.
 - **Reverse Holder-to-Document Edges (`idx_edge`):**
   Every `Create`, `Update`, `Pin`, `Unpin`, and `Reconcile` atomically maintains
   bidirectional `holder --holds--> doc` (and `session --binds--> alias`) graph edges
   in `idx_edge("holder_doc")`, enabling O(degree) `list_held_by_holder` enumeration
-  when a holder closes.
+  when a holder closes. The holder and alias page cursors are opaque and bound
+  to the snapshot sequence and query. On `Error::Conflict`, discard the prior
+  pages and restart enumeration without a cursor.
 
 ### Pure Offline `Core<B: Backend>` (`membus.scratchpads/1`)
 

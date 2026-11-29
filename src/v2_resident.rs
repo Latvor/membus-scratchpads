@@ -23,7 +23,7 @@
 
 use membus::{
     Ack, Client, ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations, IndexedMutation,
-    MembusError, MutationOp, NeighborQueryOptions, VersionGuard, WriteMutation,
+    MembusError, MutationOp, NeighborPage, NeighborQueryOptions, VersionGuard, WriteMutation,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +32,11 @@ use crate::{
     digest, document_key, identifier, json, Action, Alias, Capacity, Error, Holder, Outcome, Pin,
     Record, Request, Result, SessionHolder, Snapshot, Token, MAX_METADATA, MAX_PINS, MAX_RECORD,
 };
+
+#[cfg(test)]
+tokio::task_local! {
+    static UPDATE_PAUSE: (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+}
 
 /// Wire/storage protocol identifier for `membus` v2 scratchpad records.
 pub const PROTOCOL_V2: &str = "membus.scratchpads/2";
@@ -71,6 +76,155 @@ pub struct DocumentV2 {
     pub body_revision: u64,
     pub pins: Vec<Pin>,
     pub sealed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use membus::{
+        MembusServer, RocksDbStorage, ServerConfig, SignalBroker, SignalConfig, SignalPublisher,
+        SignalRing, StorageConfig, StorageEngine,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::{sync::Notify, time::timeout};
+
+    #[tokio::test]
+    async fn metadata_conflict_after_flush_retains_only_winner_metadata_and_charges_loser() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                ring.clone() as Arc<dyn SignalPublisher>,
+            )
+            .unwrap(),
+        );
+        let broker = Arc::new(SignalBroker::new(
+            storage.clone() as Arc<dyn StorageEngine>,
+            ring,
+            cfg,
+        ));
+        let server = MembusServer::new(
+            storage.clone() as Arc<dyn StorageEngine>,
+            broker,
+            ServerConfig::default(),
+        );
+        let handle = server
+            .bind_tcp("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let client = Client::connect(handle.endpoint()).await.unwrap();
+        let winner = ScratchpadsV2::with_default_namespace(
+            client.clone(),
+            Capacity::owned_pilot(65536, 0, 8),
+        );
+        let loser = ScratchpadsV2::with_default_namespace(
+            client.clone(),
+            Capacity::owned_pilot(65536, 0, 8),
+        );
+        let req = |op: &str, action| Request {
+            op_id: op.into(),
+            caller: "owner".into(),
+            action,
+        };
+        let token = Token::new("holder", "generation");
+        let holder = Holder::Session(token.clone());
+        winner
+            .execute(&req(
+                "register",
+                Action::HolderRegister {
+                    token,
+                    registration_ref: "witness".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let initial = winner
+            .execute(&req(
+                "create",
+                Action::Create {
+                    doc_id: "note".into(),
+                    holder: holder.clone(),
+                    body_bytes: b"initial".to_vec(),
+                },
+            ))
+            .await
+            .unwrap();
+        let update = |body: &[u8]| Action::Update {
+            doc_id: "note".into(),
+            expected: initial.version,
+            body_bytes: body.to_vec(),
+        };
+        let losing_body = b"losing uploaded bytes";
+        let losing_sha: [u8; 32] = Sha256::digest(losing_body).into();
+        let losing_request = req("loser", update(losing_body));
+        let flushed = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let allowance = loser.capacity.clone();
+        let before = allowance.remaining().unwrap();
+        let pause = (flushed.clone(), resume.clone());
+        let pending = tokio::spawn(
+            UPDATE_PAUSE.scope(pause, async move { loser.execute(&losing_request).await }),
+        );
+        timeout(Duration::from_secs(5), flushed.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .get_cas_blob(DEFAULT_NAMESPACE, losing_sha)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(losing_body.as_slice())
+        );
+        let accepted = winner
+            .execute(&req("winner", update(b"winning bytes")))
+            .await
+            .unwrap();
+        resume.notify_one();
+        assert_eq!(
+            timeout(Duration::from_secs(5), pending)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(Error::Conflict)
+        );
+        let body = winner.get_document_with_body("note").await.unwrap();
+        assert_eq!(body.snapshot.version, accepted.version);
+        assert_eq!(
+            body.body_bytes.as_deref(),
+            Some(b"winning bytes".as_slice())
+        );
+        assert_eq!(
+            winner
+                .list_held_by_holder(&holder, None, 10)
+                .await
+                .unwrap()
+                .doc_ids,
+            ["note"]
+        );
+        let after = allowance.remaining().unwrap();
+        assert!(after.0 < before.0);
+        assert_eq!((after.1, after.2), (before.1, before.2 - 1));
+        assert!(client
+            .has_cas_blob(DEFAULT_NAMESPACE, losing_sha)
+            .await
+            .unwrap());
+        drop(winner);
+        drop(client);
+        handle.shutdown().await;
+        drop(server);
+        drop(storage);
+        // A fresh resident opening the same private files still finds the body.
+        let ring = Arc::new(SignalRing::new(cfg));
+        let reopened = RocksDbStorage::open(dir.path(), StorageConfig::default(), ring).unwrap();
+        assert!(reopened
+            .has_cas_blob(DEFAULT_NAMESPACE, &losing_sha)
+            .unwrap());
+    }
 }
 
 /// Hydrated v2 document metadata paired with its verified raw binary body (if unsealed).
@@ -258,7 +412,11 @@ impl ScratchpadsV2 {
         &self.namespace
     }
 
-    async fn load<T: DeserializeOwned>(&self, key: &str, kind: &str) -> Result<Option<Snapshot<T>>> {
+    async fn load<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        kind: &str,
+    ) -> Result<Option<Snapshot<T>>> {
         let Some(stored) = self
             .client
             .get(&self.namespace, key.as_bytes())
@@ -356,6 +514,7 @@ impl ScratchpadsV2 {
     }
 
     /// O(degree) enumeration of all unsealed documents currently held by `holder` via `idx_edge`.
+    /// On `Error::Conflict`, discard prior pages and restart with no cursor.
     pub async fn list_held_by_holder(
         &self,
         holder: &Holder,
@@ -363,27 +522,9 @@ impl ScratchpadsV2 {
         limit: usize,
     ) -> Result<HeldDocPage> {
         let node = holder_node_id(holder)?;
-        let clamped = if limit == 0 {
-            DEFAULT_NEIGHBOR_LIMIT
-        } else {
-            limit.min(MAX_NEIGHBOR_LIMIT)
-        };
-        let snap = self.client.open_snapshot().await.map_err(map_membus_err)?;
-        let page = snap
-            .query_neighbors(
-                &self.namespace,
-                IDX_HOLDER_DOC,
-                &node,
-                NeighborQueryOptions {
-                    direction: GraphDirection::Out,
-                    rel_filter: Some(REL_HOLDS.to_vec()),
-                    after_cursor,
-                    limit: clamped,
-                },
-            )
-            .await
-            .map_err(map_membus_err)?;
-        let _ = snap.close().await;
+        let page = self
+            .neighbor_page(&node, REL_HOLDS, after_cursor, limit)
+            .await?;
 
         let mut doc_ids = Vec::with_capacity(page.edges.len());
         for edge in page.edges {
@@ -402,6 +543,7 @@ impl ScratchpadsV2 {
     }
 
     /// O(degree) enumeration of all active sharing aliases bound to a session `token` via `idx_edge`.
+    /// On `Error::Conflict`, discard prior pages and restart with no cursor.
     pub async fn list_aliases_for_session(
         &self,
         session: &Token,
@@ -409,28 +551,9 @@ impl ScratchpadsV2 {
         limit: usize,
     ) -> Result<BoundAliasPage> {
         let node = session.key("holder")?.into_bytes();
-        let clamped = if limit == 0 {
-            DEFAULT_NEIGHBOR_LIMIT
-        } else {
-            limit.min(MAX_NEIGHBOR_LIMIT)
-        };
-        let snap = self.client.open_snapshot().await.map_err(map_membus_err)?;
-        let page = snap
-            .query_neighbors(
-                &self.namespace,
-                IDX_HOLDER_DOC,
-                &node,
-                NeighborQueryOptions {
-                    direction: GraphDirection::Out,
-                    rel_filter: Some(REL_BINDS.to_vec()),
-                    after_cursor,
-                    limit: clamped,
-                },
-            )
-            .await
-            .map_err(map_membus_err)?;
-        let _ = snap.close().await;
-
+        let page = self
+            .neighbor_page(&node, REL_BINDS, after_cursor, limit)
+            .await?;
         let mut aliases = Vec::with_capacity(page.edges.len());
         for edge in page.edges {
             let tok: Token = serde_json::from_slice(&edge.meta).map_err(|_| Error::Corrupt)?;
@@ -445,6 +568,69 @@ impl ScratchpadsV2 {
             truncated: page.truncated,
             snapshot_seq: page.snapshot_seq,
         })
+    }
+
+    async fn neighbor_page(
+        &self,
+        node: &[u8],
+        relation: &[u8],
+        cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<NeighborPage> {
+        let clamped = if limit == 0 {
+            DEFAULT_NEIGHBOR_LIMIT
+        } else {
+            limit.min(MAX_NEIGHBOR_LIMIT)
+        };
+        let scope: [u8; 32] = Sha256::digest(json(&(&self.namespace, node, relation))?).into();
+        let after_cursor = cursor
+            .as_deref()
+            .map(|cursor| {
+                let rest = cursor
+                    .strip_prefix(b"scratch-page/1\0")
+                    .ok_or(Error::Conflict)?;
+                let rest = rest.strip_prefix(scope.as_slice()).ok_or(Error::Conflict)?;
+                let (seq, raw) = rest.split_first_chunk::<8>().ok_or(Error::Conflict)?;
+                Ok((u64::from_be_bytes(*seq), raw.to_vec()))
+            })
+            .transpose()?;
+        let snap = self.client.open_snapshot().await.map_err(map_membus_err)?;
+        let seq = snap.snapshot_seq();
+        let read = if after_cursor
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected != seq)
+        {
+            Err(Error::Conflict)
+        } else {
+            snap.query_neighbors(
+                &self.namespace,
+                IDX_HOLDER_DOC,
+                node,
+                NeighborQueryOptions {
+                    direction: GraphDirection::Out,
+                    rel_filter: Some(relation.to_vec()),
+                    after_cursor: after_cursor.map(|(_, raw)| raw),
+                    limit: clamped,
+                },
+            )
+            .await
+            .map_err(map_membus_err)
+        };
+        let _ = snap.close().await;
+        let mut page = read?;
+        if page.snapshot_seq != seq {
+            return Err(Error::Conflict);
+        }
+        page.next_cursor = page.next_cursor.map(|raw| {
+            [
+                b"scratch-page/1\0".as_slice(),
+                &scope,
+                &seq.to_be_bytes(),
+                &raw,
+            ]
+            .concat()
+        });
+        Ok(page)
     }
 
     fn outcome(version: u64, sealed: bool) -> Outcome {
@@ -471,6 +657,22 @@ impl ScratchpadsV2 {
             return Err(Error::OperationMismatch);
         }
         Ok(true)
+    }
+
+    async fn replay_update(&self, key: &[u8], payload: &[u8]) -> Result<Option<Outcome>> {
+        let Some(record) = self
+            .client
+            .get(&self.namespace, key)
+            .await
+            .map_err(map_membus_err)?
+        else {
+            return Ok(None);
+        };
+        if record.value != payload {
+            return Err(Error::OperationMismatch);
+        }
+        // Membus assigns one sequence to all writes in the indexed transaction.
+        Ok(Some(Self::outcome(record.meta.version, false)))
     }
 
     fn encode_record<T: Serialize>(
@@ -579,6 +781,7 @@ impl ScratchpadsV2 {
         encoded_bytes: Vec<u8>,
         extra_guards: Vec<VersionGuard>,
         indexes: Option<IndexMutations>,
+        receipt: Option<(Vec<u8>, Vec<u8>)>,
     ) -> Result<u64> {
         let mut guards = Vec::with_capacity(1 + extra_guards.len());
         guards.push(VersionGuard {
@@ -600,9 +803,26 @@ impl ScratchpadsV2 {
             search_op: None,
         };
 
+        let mut mutations = vec![mutation];
+        if let Some((key, value)) = receipt {
+            guards.push(VersionGuard {
+                namespace: self.namespace.clone(),
+                key: key.clone(),
+                expected: ExpectedVersion::Absent,
+            });
+            mutations.push(IndexedMutation {
+                mutation: WriteMutation {
+                    namespace: self.namespace.clone(),
+                    key,
+                    op: MutationOp::Put { value },
+                },
+                indexes: None,
+                search_op: None,
+            });
+        }
         let commit = self
             .client
-            .commit_indexed_tx(guards, vec![mutation], Ack::Flush)
+            .commit_indexed_tx(guards, mutations, Ack::Flush)
             .await
             .map_err(map_membus_err)?;
 
@@ -631,7 +851,7 @@ impl ScratchpadsV2 {
         let expected = old.map_or(ExpectedVersion::Absent, |o| {
             ExpectedVersion::Version(o.version)
         });
-        self.commit_encoded_bytes(key, expected, bytes, extra_guards, indexes)
+        self.commit_encoded_bytes(key, expected, bytes, extra_guards, indexes, None)
             .await
     }
 
@@ -933,7 +1153,10 @@ impl ScratchpadsV2 {
                 doc_id,
                 expected,
                 holder,
-            } => self.create_or_pin(req, doc_id, *expected, holder, None).await,
+            } => {
+                self.create_or_pin(req, doc_id, *expected, holder, None)
+                    .await
+            }
             Action::Update {
                 doc_id,
                 expected,
@@ -945,6 +1168,12 @@ impl ScratchpadsV2 {
                 let s = self.document(doc_id).await?;
                 if s.record.value.owner_claim != req.caller {
                     return Err(Error::Unauthorized);
+                }
+                let receipt_key =
+                    format!("update/{}", digest(&json(&(doc_id, &req.op_id))?)).into_bytes();
+                let payload = digest(&json(req)?).into_bytes();
+                if let Some(outcome) = self.replay_update(&receipt_key, &payload).await? {
+                    return Ok(outcome);
                 }
                 if self.replay(&s, req)? {
                     return Ok(Self::outcome(s.version, s.record.value.sealed));
@@ -962,8 +1191,11 @@ impl ScratchpadsV2 {
                 let edges = build_doc_edges(&v)?;
                 let encoded = Self::encode_record("document", Some(&s), &v, req)?;
                 self.capacity.charge(
-                    encoded.len().saturating_add(body_bytes.len()),
-                    false,
+                    encoded
+                        .len()
+                        .saturating_add(body_bytes.len())
+                        .saturating_add(receipt_key.len() + payload.len() + 4096),
+                    true,
                     false,
                 )?;
                 let persisted_sha = self
@@ -974,16 +1206,30 @@ impl ScratchpadsV2 {
                 if persisted_sha != local_sha {
                     return Err(Error::Corrupt);
                 }
-                let ver = self
+                #[cfg(test)]
+                if let Ok((flushed, resume)) = UPDATE_PAUSE.try_with(|p| (p.0.clone(), p.1.clone()))
+                {
+                    flushed.notify_one();
+                    resume.notified().await;
+                }
+                let result = self
                     .commit_encoded_bytes(
                         &document_key(doc_id)?,
                         ExpectedVersion::Version(s.version),
                         encoded,
                         Vec::new(),
                         Some(edges),
+                        Some((receipt_key.clone(), payload.clone())),
                     )
-                    .await?;
-                Ok(Self::outcome(ver, false))
+                    .await;
+                match result {
+                    Ok(version) => Ok(Self::outcome(version, false)),
+                    Err(Error::Conflict) => self
+                        .replay_update(&receipt_key, &payload)
+                        .await?
+                        .ok_or(Error::Conflict),
+                    Err(error) => Err(error),
+                }
             }
             Action::Unpin {
                 doc_id,
@@ -1190,7 +1436,7 @@ impl ScratchpadsV2 {
             ExpectedVersion::Version(s.version)
         });
         let ver = self
-            .commit_encoded_bytes(&dk, expected_ver, encoded, holder_guards, Some(edges))
+            .commit_encoded_bytes(&dk, expected_ver, encoded, holder_guards, Some(edges), None)
             .await?;
         Ok(Self::outcome(ver, false))
     }

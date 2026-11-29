@@ -87,6 +87,66 @@ fn req(op_id: &str, action: Action) -> Request {
 }
 
 #[tokio::test]
+async fn delayed_update_replay_returns_original_receipt_and_keeps_later_body() {
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+    let token = Token::new("held", "g1");
+    core.execute(&req("register", Action::HolderRegister {
+        token: token.clone(), registration_ref: "registered".into(),
+    })).await.unwrap();
+    let created = core.execute(&req("create", Action::Create {
+        doc_id: "note".into(), holder: Holder::Session(token), body_bytes: vec![0],
+    })).await.unwrap();
+    let update = |id, expected, byte| req(id, Action::Update {
+        doc_id: "note".into(), expected, body_bytes: vec![byte],
+    });
+    let a = update("update-a", created.version, 1);
+    // Read the state through a second client, as after a lost response.
+    let _ = core.execute(&a).await.unwrap();
+    let other = env.connect().await;
+    let a_version = other.document("note").await.unwrap().version;
+    assert_eq!(other.execute(&a).await.unwrap().version, a_version);
+    let b = update("update-b", a_version, 2);
+    let b_receipt = other.execute(&b).await.unwrap();
+    let allowance = core.capacity.remaining().unwrap();
+    assert_eq!(core.execute(&a).await.unwrap().version, a_version);
+    assert_eq!(core.execute(&update("update-a", created.version, 3)).await, Err(Error::OperationMismatch));
+    assert_eq!(core.capacity.remaining().unwrap(), allowance);
+    let current = core.get_document_with_body("note").await.unwrap();
+    assert_eq!(current.snapshot.version, b_receipt.version);
+    assert_eq!(current.body_bytes, Some(vec![2]));
+}
+
+#[tokio::test]
+async fn concurrent_holder_edge_insert_requires_pagination_restart() {
+    let env = TestEnv::start().await;
+    let reader = env.connect().await;
+    let writer = env.connect().await;
+    let token = Token::new("held", "g1");
+    writer.execute(&req("register", Action::HolderRegister {
+        token: token.clone(), registration_ref: "registered".into(),
+    })).await.unwrap();
+    let holder = Holder::Session(token.clone());
+    let create = |name: &str| req(name, Action::Create {
+        doc_id: name.into(), holder: holder.clone(), body_bytes: Vec::new(),
+    });
+    for name in ["bravo", "delta"] {
+        writer.execute(&create(name)).await.unwrap();
+    }
+    let first = reader.list_held_by_holder(&holder, None, 1).await.unwrap();
+    assert_eq!(first.doc_ids, ["bravo"]);
+    assert!(first.truncated);
+    let stable = reader.list_held_by_holder(&holder, first.next_cursor.clone(), 1).await.unwrap();
+    assert_eq!(stable.doc_ids, ["delta"]);
+    assert_eq!(stable.snapshot_seq, first.snapshot_seq);
+    writer.execute(&create("alpha")).await.unwrap();
+    assert_eq!(reader.list_held_by_holder(&holder, first.next_cursor, 1).await, Err(Error::Conflict));
+    let restarted = reader.list_held_by_holder(&holder, None, 10).await.unwrap();
+    assert!(restarted.snapshot_seq > first.snapshot_seq);
+    assert_eq!(restarted.doc_ids, ["alpha", "bravo", "delta"]);
+}
+
+#[tokio::test]
 async fn concurrent_pin_vs_close_holder_atomic_version_guard_zero_split_brain() {
     let env = TestEnv::start().await;
     let setup = env.connect().await;

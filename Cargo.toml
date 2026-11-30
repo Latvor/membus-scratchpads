@@ -18,6 +18,14 @@ tempfile = "3.27.0"
 name = "scratch"
 path = "src/main.rs"
 
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "warn"

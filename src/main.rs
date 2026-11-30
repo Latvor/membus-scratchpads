@@ -6,6 +6,8 @@ use membus_scratchpads::{
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+type Options = BTreeMap<String, Vec<String>>;
+
 const HELP: &str = "scratch contract\nscratch get|status DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch held-by --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nExplicit owner-closure witness only: no TTL auto-expiry or automatic deletion of unsealed holds.";
 
 const KNOWN_FLAGS: &[&str] = &[
@@ -53,25 +55,19 @@ enum Command {
     },
 }
 
-fn flag<'a>(
-    m: &'a BTreeMap<String, Vec<String>>,
-    name: &str,
-) -> std::result::Result<&'a str, String> {
+fn flag<'a>(m: &'a Options, name: &str) -> std::result::Result<&'a str, String> {
     let v = m.get(name).ok_or_else(|| format!("missing --{name}"))?;
     if v.len() != 1 {
         return Err(format!("--{name} expects one value"));
     }
     Ok(&v[0])
 }
-fn number(m: &BTreeMap<String, Vec<String>>, name: &str) -> std::result::Result<u64, String> {
+fn number(m: &Options, name: &str) -> std::result::Result<u64, String> {
     flag(m, name)?
         .parse()
         .map_err(|_| format!("--{name} must be an integer"))
 }
-fn values<'a>(
-    m: &'a BTreeMap<String, Vec<String>>,
-    name: &str,
-) -> std::result::Result<&'a [String], String> {
+fn values<'a>(m: &'a Options, name: &str) -> std::result::Result<&'a [String], String> {
     m.get(name)
         .map(Vec::as_slice)
         .ok_or_else(|| format!("missing --{name}"))
@@ -82,7 +78,7 @@ fn token(v: &[String]) -> std::result::Result<Token, String> {
     }
     Ok(Token::new(&v[0], &v[1]))
 }
-fn holder(m: &BTreeMap<String, Vec<String>>) -> std::result::Result<Holder, String> {
+fn holder(m: &Options) -> std::result::Result<Holder, String> {
     let session = m.get("holder-session").or_else(|| m.get("session"));
     let alias = m.get("holder-alias").or_else(|| m.get("alias"));
     if m.contains_key("holder-session") && m.contains_key("session") {
@@ -117,14 +113,16 @@ fn validate_local_pipe_name(raw: &str) -> std::result::Result<String, String> {
     Ok(raw.to_owned())
 }
 
-fn parse_endpoint(m: &BTreeMap<String, Vec<String>>) -> std::result::Result<membus::Endpoint, String> {
+fn parse_endpoint(m: &Options) -> std::result::Result<membus::Endpoint, String> {
     match (m.get("pipe"), m.get("endpoint")) {
         (Some(_), Some(_)) => Err("specify only one of --pipe or --endpoint".into()),
         (Some(v), None) => {
             if v.len() != 1 {
                 return Err("--pipe expects one value".into());
             }
-            Ok(membus::Endpoint::NamedPipe(validate_local_pipe_name(&v[0])?))
+            Ok(membus::Endpoint::NamedPipe(validate_local_pipe_name(
+                &v[0],
+            )?))
         }
         (None, Some(v)) => {
             if v.len() != 1 {
@@ -136,13 +134,15 @@ fn parse_endpoint(m: &BTreeMap<String, Vec<String>>) -> std::result::Result<memb
                     .map_err(|e| format!("invalid tcp endpoint: {e}"))?;
                 Ok(membus::Endpoint::Tcp(addr))
             } else {
-                Ok(membus::Endpoint::NamedPipe(validate_local_pipe_name(&v[0])?))
+                Ok(membus::Endpoint::NamedPipe(validate_local_pipe_name(
+                    &v[0],
+                )?))
             }
         }
         (None, None) => Err("missing --pipe or --endpoint".into()),
     }
 }
-fn body(m: &BTreeMap<String, Vec<String>>) -> std::result::Result<Vec<u8>, String> {
+fn body(m: &Options) -> std::result::Result<Vec<u8>, String> {
     use std::io::Read;
     let f = std::fs::File::open(flag(m, "text-file")?).map_err(|e| e.to_string())?;
     let mut b = Vec::new();
@@ -166,25 +166,16 @@ fn flag_arity(name: &str) -> Option<usize> {
     }
 }
 
-fn check_allowed_flags(
-    options: &BTreeMap<String, Vec<String>>,
-    allowed: &[&str],
-) -> std::result::Result<(), String> {
+fn check_allowed_flags(options: &Options, allowed: &[&str]) -> std::result::Result<(), String> {
     if let Some(k) = options.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(format!("option --{k} is not valid for this command"));
     }
     Ok(())
 }
 
-fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
-    if args.len() == 1 && args[0] == "contract" {
-        return Ok(Command::Contract);
-    }
-    if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
-        return Ok(Command::Help);
-    }
+fn collect_arguments(args: &[String]) -> std::result::Result<(Vec<String>, Options), String> {
     let mut positional = Vec::new();
-    let mut options: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut options: Options = BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -222,6 +213,215 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
             i += 1;
         }
     }
+    Ok((positional, options))
+}
+
+fn check_positionals(positional: &[String], expected: usize) -> std::result::Result<(), String> {
+    if positional.len() < expected {
+        return Err("missing positional argument".into());
+    }
+    if positional.len() > expected {
+        return Err(format!(
+            "unexpected positional argument: {}",
+            positional[expected]
+        ));
+    }
+    Ok(())
+}
+
+const COMMON_MUT: &[&str] = &[
+    "pipe",
+    "endpoint",
+    "contract-digest",
+    "caller",
+    "op-id",
+    "growth-bytes",
+    "closure-bytes",
+    "new-keys",
+];
+
+fn check_mutation_flags(options: &Options, extra: &[&str]) -> std::result::Result<(), String> {
+    let mut allowed = COMMON_MUT.to_vec();
+    allowed.extend_from_slice(extra);
+    check_allowed_flags(options, &allowed)
+}
+
+fn parse_holder_action(
+    verb: &str,
+    subcommand: &str,
+    target: Token,
+    options: &Options,
+) -> std::result::Result<Action, String> {
+    let expected = || number(options, "expected");
+    let close_ref = || flag(options, "closure-ref").map(str::to_string);
+    let action = match (verb, subcommand) {
+        ("holder", "register") => {
+            check_mutation_flags(options, &["registration-ref"])?;
+            Action::HolderRegister {
+                token: target,
+                registration_ref: flag(options, "registration-ref")?.into(),
+            }
+        }
+        ("holder", "close") => {
+            check_mutation_flags(options, &["expected", "closure-ref"])?;
+            Action::HolderClose {
+                token: target,
+                expected: expected()?,
+                closure_ref: close_ref()?,
+            }
+        }
+        ("alias", "create") => {
+            check_mutation_flags(options, &["bound-session"])?;
+            let v = values(options, "bound-session")?;
+            if v.is_empty() || !v.len().is_multiple_of(2) {
+                return Err("bound sessions require ID GENERATION pairs".into());
+            }
+            Action::AliasCreate {
+                token: target,
+                bound_sessions: v
+                    .chunks(2)
+                    .map(token)
+                    .collect::<std::result::Result<_, _>>()?,
+            }
+        }
+        ("alias", "bind") => {
+            check_mutation_flags(options, &["expected", "session"])?;
+            Action::AliasBind {
+                token: target,
+                expected: expected()?,
+                session: token(values(options, "session")?)?,
+            }
+        }
+        ("alias", "unbind") => {
+            check_mutation_flags(options, &["expected", "session", "closure-ref"])?;
+            Action::AliasUnbind {
+                token: target,
+                expected: expected()?,
+                session: token(values(options, "session")?)?,
+                closure_ref: close_ref()?,
+            }
+        }
+        ("alias", "close") => {
+            check_mutation_flags(options, &["expected", "closure-ref"])?;
+            Action::AliasClose {
+                token: target,
+                expected: expected()?,
+                closure_ref: close_ref()?,
+            }
+        }
+        ("alias", "reconcile") => {
+            check_mutation_flags(options, &["expected"])?;
+            Action::AliasReconcile {
+                token: target,
+                expected: expected()?,
+            }
+        }
+        _ => return Err("unsupported holder/alias operation".into()),
+    };
+    Ok(action)
+}
+
+fn parse_action(
+    verb: &str,
+    positional: &[String],
+    options: &Options,
+) -> std::result::Result<Action, String> {
+    let expected = || number(options, "expected");
+    let close_ref = || flag(options, "closure-ref").map(str::to_string);
+
+    let action = match verb {
+        "create" => {
+            check_positionals(positional, 1)?;
+            check_mutation_flags(
+                options,
+                &[
+                    "id",
+                    "text-file",
+                    "holder-session",
+                    "holder-alias",
+                    "session",
+                    "alias",
+                ],
+            )?;
+            Action::Create {
+                doc_id: flag(options, "id")?.into(),
+                holder: holder(options)?,
+                body_bytes: body(options)?,
+            }
+        }
+        "update" => {
+            check_positionals(positional, 2)?;
+            check_mutation_flags(options, &["expected", "text-file"])?;
+            Action::Update {
+                doc_id: positional[1].clone(),
+                expected: expected()?,
+                body_bytes: body(options)?,
+            }
+        }
+        "pin" => {
+            check_positionals(positional, 2)?;
+            check_mutation_flags(
+                options,
+                &[
+                    "expected",
+                    "holder-session",
+                    "holder-alias",
+                    "session",
+                    "alias",
+                ],
+            )?;
+            Action::Pin {
+                doc_id: positional[1].clone(),
+                expected: expected()?,
+                holder: holder(options)?,
+            }
+        }
+        "unpin" => {
+            check_positionals(positional, 2)?;
+            check_mutation_flags(
+                options,
+                &[
+                    "expected",
+                    "closure-ref",
+                    "holder-session",
+                    "holder-alias",
+                    "session",
+                    "alias",
+                ],
+            )?;
+            Action::Unpin {
+                doc_id: positional[1].clone(),
+                expected: expected()?,
+                holder: holder(options)?,
+                closure_ref: close_ref()?,
+            }
+        }
+        "reconcile" => {
+            check_positionals(positional, 2)?;
+            check_mutation_flags(options, &["expected"])?;
+            Action::Reconcile {
+                doc_id: positional[1].clone(),
+                expected: expected()?,
+            }
+        }
+        "holder" | "alias" => {
+            check_positionals(positional, 4)?;
+            let target = Token::new(&positional[2], &positional[3]);
+            parse_holder_action(verb, &positional[1], target, options)?
+        }
+        _ => return Err("unsupported operation".into()),
+    };
+    Ok(action)
+}
+
+fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
+    if args.len() == 1 && args[0] == "contract" {
+        return Ok(Command::Contract);
+    }
+    if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
+        return Ok(Command::Help);
+    }
+    let (positional, options) = collect_arguments(args)?;
     let verb = positional
         .first()
         .cloned()
@@ -242,32 +442,9 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
         "session",
         "alias",
     ];
-    const COMMON_MUT: &[&str] = &[
-        "pipe",
-        "endpoint",
-        "contract-digest",
-        "caller",
-        "op-id",
-        "growth-bytes",
-        "closure-bytes",
-        "new-keys",
-    ];
-    let exact_pos = |expected: usize| -> std::result::Result<(), String> {
-        if positional.len() < expected {
-            return Err("missing positional argument".into());
-        }
-        if positional.len() > expected {
-            return Err(format!(
-                "unexpected positional argument: {}",
-                positional[expected]
-            ));
-        }
-        Ok(())
-    };
-
     match verb.as_str() {
         "get" | "status" => {
-            exact_pos(2)?;
+            check_positionals(&positional, 2)?;
             check_allowed_flags(&options, READ_FLAGS)?;
             return Ok(Command::Get {
                 endpoint,
@@ -275,7 +452,7 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
             });
         }
         "held-by" => {
-            exact_pos(1)?;
+            check_positionals(&positional, 1)?;
             check_allowed_flags(&options, HELD_BY_FLAGS)?;
             return Ok(Command::HeldBy {
                 endpoint,
@@ -285,162 +462,7 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
         _ => {}
     }
 
-    let allowed_with = |extra: &[&'static str]| -> Vec<&'static str> {
-        let mut v = COMMON_MUT.to_vec();
-        v.extend_from_slice(extra);
-        v
-    };
-    let expected = || number(&options, "expected");
-    let close_ref = || flag(&options, "closure-ref").map(str::to_string);
-
-    let action = match verb.as_str() {
-        "create" => {
-            exact_pos(1)?;
-            check_allowed_flags(
-                &options,
-                &allowed_with(&[
-                    "id",
-                    "text-file",
-                    "holder-session",
-                    "holder-alias",
-                    "session",
-                    "alias",
-                ]),
-            )?;
-            Action::Create {
-                doc_id: flag(&options, "id")?.into(),
-                holder: holder(&options)?,
-                body_bytes: body(&options)?,
-            }
-        }
-        "update" => {
-            exact_pos(2)?;
-            check_allowed_flags(&options, &allowed_with(&["expected", "text-file"]))?;
-            Action::Update {
-                doc_id: positional[1].clone(),
-                expected: expected()?,
-                body_bytes: body(&options)?,
-            }
-        }
-        "pin" => {
-            exact_pos(2)?;
-            check_allowed_flags(
-                &options,
-                &allowed_with(&[
-                    "expected",
-                    "holder-session",
-                    "holder-alias",
-                    "session",
-                    "alias",
-                ]),
-            )?;
-            Action::Pin {
-                doc_id: positional[1].clone(),
-                expected: expected()?,
-                holder: holder(&options)?,
-            }
-        }
-        "unpin" => {
-            exact_pos(2)?;
-            check_allowed_flags(
-                &options,
-                &allowed_with(&[
-                    "expected",
-                    "closure-ref",
-                    "holder-session",
-                    "holder-alias",
-                    "session",
-                    "alias",
-                ]),
-            )?;
-            Action::Unpin {
-                doc_id: positional[1].clone(),
-                expected: expected()?,
-                holder: holder(&options)?,
-                closure_ref: close_ref()?,
-            }
-        }
-        "reconcile" => {
-            exact_pos(2)?;
-            check_allowed_flags(&options, &allowed_with(&["expected"]))?;
-            Action::Reconcile {
-                doc_id: positional[1].clone(),
-                expected: expected()?,
-            }
-        }
-        "holder" | "alias" => {
-            exact_pos(4)?;
-            let t = Token::new(&positional[2], &positional[3]);
-            match (verb.as_str(), positional[1].as_str()) {
-                ("holder", "register") => {
-                    check_allowed_flags(&options, &allowed_with(&["registration-ref"]))?;
-                    Action::HolderRegister {
-                        token: t,
-                        registration_ref: flag(&options, "registration-ref")?.into(),
-                    }
-                }
-                ("holder", "close") => {
-                    check_allowed_flags(&options, &allowed_with(&["expected", "closure-ref"]))?;
-                    Action::HolderClose {
-                        token: t,
-                        expected: expected()?,
-                        closure_ref: close_ref()?,
-                    }
-                }
-                ("alias", "create") => {
-                    check_allowed_flags(&options, &allowed_with(&["bound-session"]))?;
-                    let v = values(&options, "bound-session")?;
-                    if v.is_empty() || !v.len().is_multiple_of(2) {
-                        return Err("bound sessions require ID GENERATION pairs".into());
-                    }
-                    Action::AliasCreate {
-                        token: t,
-                        bound_sessions: v
-                            .chunks(2)
-                            .map(token)
-                            .collect::<std::result::Result<_, _>>()?,
-                    }
-                }
-                ("alias", "bind") => {
-                    check_allowed_flags(&options, &allowed_with(&["expected", "session"]))?;
-                    Action::AliasBind {
-                        token: t,
-                        expected: expected()?,
-                        session: token(values(&options, "session")?)?,
-                    }
-                }
-                ("alias", "unbind") => {
-                    check_allowed_flags(
-                        &options,
-                        &allowed_with(&["expected", "session", "closure-ref"]),
-                    )?;
-                    Action::AliasUnbind {
-                        token: t,
-                        expected: expected()?,
-                        session: token(values(&options, "session")?)?,
-                        closure_ref: close_ref()?,
-                    }
-                }
-                ("alias", "close") => {
-                    check_allowed_flags(&options, &allowed_with(&["expected", "closure-ref"]))?;
-                    Action::AliasClose {
-                        token: t,
-                        expected: expected()?,
-                        closure_ref: close_ref()?,
-                    }
-                }
-                ("alias", "reconcile") => {
-                    check_allowed_flags(&options, &allowed_with(&["expected"]))?;
-                    Action::AliasReconcile {
-                        token: t,
-                        expected: expected()?,
-                    }
-                }
-                _ => return Err("unsupported holder/alias operation".into()),
-            }
-        }
-        _ => return Err("unsupported operation".into()),
-    };
+    let action = parse_action(&verb, &positional, &options)?;
     let capacity = Capacity::owned_pilot(
         number(&options, "growth-bytes")?,
         number(&options, "closure-bytes")?,
@@ -561,7 +583,13 @@ mod cli_tests {
     fn rejects_invalid_syntax_foreign_flags_and_extra_positionals_before_pipe() {
         let d = contract_digest();
         let bad_cases = [
-            s(&["bogus", "--pipe", r"\\.\pipe\never", "--contract-digest", &d]),
+            s(&[
+                "bogus",
+                "--pipe",
+                r"\\.\pipe\never",
+                "--contract-digest",
+                &d,
+            ]),
             s(&[
                 "get",
                 "doc1",
@@ -701,7 +729,15 @@ mod cli_tests {
                 "--pipe must reject '{bad}'"
             );
             assert!(
-                parse_cli(&s(&["get", "doc1", "--endpoint", bad, "--contract-digest", &d])).is_err(),
+                parse_cli(&s(&[
+                    "get",
+                    "doc1",
+                    "--endpoint",
+                    bad,
+                    "--contract-digest",
+                    &d
+                ]))
+                .is_err(),
                 "--endpoint must reject '{bad}'"
             );
         }

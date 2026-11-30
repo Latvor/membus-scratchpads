@@ -524,190 +524,28 @@ impl<B: Backend> Core<B> {
                 token,
                 expected,
                 closure_ref,
-            } => {
-                identifier(closure_ref)?;
-                let s = self.holder(token)?;
-                if s.record.value.owner_claim != req.caller {
-                    return Err(Error::Unauthorized);
-                }
-                if self.replay(&s, req)? {
-                    return Ok(Self::outcome(s.version, false));
-                }
-                Self::expect(s.version, *expected)?;
-                if s.record.value.closure_ref.is_some() {
-                    return Err(Error::HolderClosed);
-                }
-                let mut v = s.record.value.clone();
-                v.closure_ref = Some(closure_ref.clone());
-                let n = self.put(
-                    &token.key("holder")?,
-                    "holder",
-                    Some(&s),
-                    v,
-                    req,
-                    "holder",
-                    true,
-                )?;
-                Ok(Self::outcome(n, false))
-            }
+            } => self.close_holder(req, token, *expected, closure_ref),
             Action::AliasCreate {
                 token,
                 bound_sessions,
-            } => {
-                if bound_sessions.is_empty() || bound_sessions.len() > MAX_PINS {
-                    return Err(Error::Invalid("alias bound set".into()));
-                }
-                let mut bound = bound_sessions.clone();
-                bound.sort();
-                bound.dedup();
-                if bound.len() != bound_sessions.len() {
-                    return Err(Error::Invalid("duplicate binding".into()));
-                }
-                let k = token.key("alias")?;
-                let prior = self.load::<Alias>(&k, "alias")?;
-                if let Some(s) = prior {
-                    if s.record.value.token != *token {
-                        return Err(Error::Corrupt);
-                    }
-                    if self.replay(&s, req)? {
-                        return self.alias_postcheck(s.version, &s.record.value);
-                    }
-                    return Err(Error::Conflict);
-                }
-                for t in &bound {
-                    self.require_open(&Holder::Session(t.clone()))?;
-                }
-                let v = Alias {
-                    token: token.clone(),
-                    owner_scope: req.caller.clone(),
-                    bound_sessions: bound,
-                    closure_ref: None,
-                };
-                let n = self.put(&k, "alias", None, v.clone(), req, "alias", false)?;
-                self.alias_postcheck(n, &v)
-            }
+            } => self.create_alias(req, token, bound_sessions),
             Action::AliasBind {
                 token,
                 expected,
                 session,
-            } => {
-                let s = self.alias(token)?;
-                if s.record.value.owner_scope != req.caller {
-                    return Err(Error::Unauthorized);
-                }
-                if self.replay(&s, req)? {
-                    return self.binding_postcheck(token, session);
-                }
-                Self::expect(s.version, *expected)?;
-                if s.record.value.closure_ref.is_some() {
-                    return Err(Error::HolderClosed);
-                }
-                // An unreconciled marker is not authority to extend a finished generation.
-                self.alias_has_open_member(&s.record.value)?;
-                self.require_open(&Holder::Session(session.clone()))?;
-                let mut v = s.record.value.clone();
-                if v.bound_sessions.contains(session) {
-                    return Err(Error::Conflict);
-                }
-                if v.bound_sessions.len() >= MAX_PINS {
-                    return Err(Error::Capacity);
-                }
-                v.bound_sessions.push(session.clone());
-                v.bound_sessions.sort();
-                let n = self.put(
-                    &token.key("alias")?,
-                    "alias",
-                    Some(&s),
-                    v.clone(),
-                    req,
-                    "alias",
-                    false,
-                )?;
-                let _ = n;
-                self.binding_postcheck(token, session)
-            }
+            } => self.bind_alias(req, token, *expected, session),
             Action::AliasClose {
                 token,
                 expected,
                 closure_ref,
-            }
-            | Action::AliasUnbind {
+            } => self.close_or_unbind_alias(req, token, *expected, closure_ref, None),
+            Action::AliasUnbind {
                 token,
                 expected,
+                session,
                 closure_ref,
-                ..
-            } => {
-                identifier(closure_ref)?;
-                let s = self.alias(token)?;
-                if s.record.value.owner_scope != req.caller {
-                    return Err(Error::Unauthorized);
-                }
-                if self.replay(&s, req)? {
-                    return Ok(Self::outcome(s.version, false));
-                }
-                Self::expect(s.version, *expected)?;
-                if s.record.value.closure_ref.is_some() {
-                    return Err(Error::HolderClosed);
-                }
-                let mut v = s.record.value.clone();
-                if let Action::AliasUnbind { session, .. } = &req.action {
-                    if !v.bound_sessions.contains(session) {
-                        return Err(Error::NotFound);
-                    }
-                    v.bound_sessions.retain(|t| t != session);
-                    if v.bound_sessions.is_empty() {
-                        v.closure_ref = Some(closure_ref.clone());
-                    }
-                } else {
-                    v.closure_ref = Some(closure_ref.clone());
-                }
-                let n = self.put(
-                    &token.key("alias")?,
-                    "alias",
-                    Some(&s),
-                    v,
-                    req,
-                    "alias",
-                    true,
-                )?;
-                Ok(Self::outcome(n, false))
-            }
-            Action::AliasReconcile { token, expected } => {
-                let s = self.alias(token)?;
-                if self.replay(&s, req)? {
-                    return Ok(Self::outcome(s.version, false));
-                }
-                Self::expect(s.version, *expected)?;
-                if s.record.value.closure_ref.is_some() {
-                    return Ok(Self::outcome(s.version, false));
-                }
-                let mut refs = Vec::new();
-                for t in &s.record.value.bound_sessions {
-                    match self.state(&Holder::Session(t.clone())) {
-                        Ok((_, Some(w))) => refs.push((t.clone(), w)),
-                        Ok((_, None)) | Err(Error::UnknownHolder) => {
-                            return Ok(Self::outcome(s.version, false))
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                if refs.is_empty() {
-                    return Err(Error::Corrupt);
-                }
-                let mut v = s.record.value.clone();
-                v.closure_ref = Some(format!("bound-closures-sha256:{}", digest(&json(&refs)?)));
-                // Exact bound tokens and their durable witnesses remain in their holder keys.
-                let n = self.put(
-                    &token.key("alias")?,
-                    "alias",
-                    Some(&s),
-                    v,
-                    req,
-                    "alias",
-                    true,
-                )?;
-                Ok(Self::outcome(n, false))
-            }
+            } => self.close_or_unbind_alias(req, token, *expected, closure_ref, Some(session)),
+            Action::AliasReconcile { token, expected } => self.reconcile_alias(req, token, *expected),
             Action::Update {
                 doc_id,
                 expected,
@@ -783,6 +621,203 @@ impl<B: Backend> Core<B> {
             Action::Reconcile { doc_id, expected } => self.reconcile(req, doc_id, *expected),
         }
     }
+
+    fn close_holder(
+        &mut self,
+        req: &Request,
+        token: &Token,
+        expected: u64,
+        closure_ref: &str,
+    ) -> Result<Outcome> {
+        identifier(closure_ref)?;
+        let s = self.holder(token)?;
+        if s.record.value.owner_claim != req.caller {
+            return Err(Error::Unauthorized);
+        }
+        if self.replay(&s, req)? {
+            return Ok(Self::outcome(s.version, false));
+        }
+        Self::expect(s.version, expected)?;
+        if s.record.value.closure_ref.is_some() {
+            return Err(Error::HolderClosed);
+        }
+        let mut v = s.record.value.clone();
+        v.closure_ref = Some(closure_ref.to_owned());
+        let n = self.put(
+            &token.key("holder")?,
+            "holder",
+            Some(&s),
+            v,
+            req,
+            "holder",
+            true,
+        )?;
+        Ok(Self::outcome(n, false))
+    }
+
+    fn create_alias(
+        &mut self,
+        req: &Request,
+        token: &Token,
+        bound_sessions: &[Token],
+    ) -> Result<Outcome> {
+        if bound_sessions.is_empty() || bound_sessions.len() > MAX_PINS {
+            return Err(Error::Invalid("alias bound set".into()));
+        }
+        let mut bound = bound_sessions.to_vec();
+        bound.sort();
+        bound.dedup();
+        if bound.len() != bound_sessions.len() {
+            return Err(Error::Invalid("duplicate binding".into()));
+        }
+        let k = token.key("alias")?;
+        let prior = self.load::<Alias>(&k, "alias")?;
+        if let Some(s) = prior {
+            if s.record.value.token != *token {
+                return Err(Error::Corrupt);
+            }
+            if self.replay(&s, req)? {
+                return self.alias_postcheck(s.version, &s.record.value);
+            }
+            return Err(Error::Conflict);
+        }
+        for t in &bound {
+            self.require_open(&Holder::Session(t.clone()))?;
+        }
+        let v = Alias {
+            token: token.clone(),
+            owner_scope: req.caller.clone(),
+            bound_sessions: bound,
+            closure_ref: None,
+        };
+        let n = self.put(&k, "alias", None, v.clone(), req, "alias", false)?;
+        self.alias_postcheck(n, &v)
+    }
+
+    fn bind_alias(
+        &mut self,
+        req: &Request,
+        token: &Token,
+        expected: u64,
+        session: &Token,
+    ) -> Result<Outcome> {
+        let s = self.alias(token)?;
+        if s.record.value.owner_scope != req.caller {
+            return Err(Error::Unauthorized);
+        }
+        if self.replay(&s, req)? {
+            return self.binding_postcheck(token, session);
+        }
+        Self::expect(s.version, expected)?;
+        if s.record.value.closure_ref.is_some() {
+            return Err(Error::HolderClosed);
+        }
+        // An unreconciled marker is not authority to extend a finished generation.
+        self.alias_has_open_member(&s.record.value)?;
+        self.require_open(&Holder::Session(session.clone()))?;
+        let mut v = s.record.value.clone();
+        if v.bound_sessions.contains(session) {
+            return Err(Error::Conflict);
+        }
+        if v.bound_sessions.len() >= MAX_PINS {
+            return Err(Error::Capacity);
+        }
+        v.bound_sessions.push(session.clone());
+        v.bound_sessions.sort();
+        let n = self.put(
+            &token.key("alias")?,
+            "alias",
+            Some(&s),
+            v.clone(),
+            req,
+            "alias",
+            false,
+        )?;
+        let _ = n;
+        self.binding_postcheck(token, session)
+    }
+
+    fn close_or_unbind_alias(
+        &mut self,
+        req: &Request,
+        token: &Token,
+        expected: u64,
+        closure_ref: &str,
+        session: Option<&Token>,
+    ) -> Result<Outcome> {
+        identifier(closure_ref)?;
+        let s = self.alias(token)?;
+        if s.record.value.owner_scope != req.caller {
+            return Err(Error::Unauthorized);
+        }
+        if self.replay(&s, req)? {
+            return Ok(Self::outcome(s.version, false));
+        }
+        Self::expect(s.version, expected)?;
+        if s.record.value.closure_ref.is_some() {
+            return Err(Error::HolderClosed);
+        }
+        let mut v = s.record.value.clone();
+        if let Some(session) = session {
+            if !v.bound_sessions.contains(session) {
+                return Err(Error::NotFound);
+            }
+            v.bound_sessions.retain(|t| t != session);
+            if v.bound_sessions.is_empty() {
+                v.closure_ref = Some(closure_ref.to_owned());
+            }
+        } else {
+            v.closure_ref = Some(closure_ref.to_owned());
+        }
+        let n = self.put(
+            &token.key("alias")?,
+            "alias",
+            Some(&s),
+            v,
+            req,
+            "alias",
+            true,
+        )?;
+        Ok(Self::outcome(n, false))
+    }
+
+    fn reconcile_alias(&mut self, req: &Request, token: &Token, expected: u64) -> Result<Outcome> {
+        let s = self.alias(token)?;
+        if self.replay(&s, req)? {
+            return Ok(Self::outcome(s.version, false));
+        }
+        Self::expect(s.version, expected)?;
+        if s.record.value.closure_ref.is_some() {
+            return Ok(Self::outcome(s.version, false));
+        }
+        let mut refs = Vec::new();
+        for t in &s.record.value.bound_sessions {
+            match self.state(&Holder::Session(t.clone())) {
+                Ok((_, Some(w))) => refs.push((t.clone(), w)),
+                Ok((_, None)) | Err(Error::UnknownHolder) => {
+                    return Ok(Self::outcome(s.version, false))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if refs.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        let mut v = s.record.value.clone();
+        v.closure_ref = Some(format!("bound-closures-sha256:{}", digest(&json(&refs)?)));
+        // Exact bound tokens and their durable witnesses remain in their holder keys.
+        let n = self.put(
+            &token.key("alias")?,
+            "alias",
+            Some(&s),
+            v,
+            req,
+            "alias",
+            true,
+        )?;
+        Ok(Self::outcome(n, false))
+    }
+
     fn alias_postcheck(&mut self, version: u64, alias: &Alias) -> Result<Outcome> {
         // A binding racing explicit holder closure cannot be returned as a verified live binding.
         for t in &alias.bound_sessions {

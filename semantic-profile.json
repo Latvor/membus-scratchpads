@@ -29,6 +29,10 @@
     {
       "name": "resident",
       "globs": ["src/v2_resident.rs"]
+    },
+    {
+      "name": "verification",
+      "globs": ["tools/verify.py"]
     }
   ],
   "allowed_edges": [

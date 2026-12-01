@@ -57,10 +57,32 @@ remain preserved for deterministic offline contract verification. See
 
 ## Verification
 
-```sh
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --no-fail-fast
+On Windows, use Git, Python 3.10 or newer, PowerShell 7, and a Rust toolchain
+with Clippy. Set `EVAL_LAUNCHER_SCRATCH` to a private directory outside the
+checkout on the same volume. Keep that setting for verification and push.
+
+```powershell
+python -B tools/verify.py install-hook
+lineup run --uses cpu=8,mem=8 -- python -B tools/verify.py verify
+git push origin main
 ```
+
+Install the adapter after installing the checkout's Pushscreen hook. The adapter
+passes Git's original arguments and ref tuples to the existing hook, then
+requires a successful Windows receipt for each outgoing commit. Initial refs
+require the same full-tree verification as updates. Deletions still go through
+Pushscreen. Receipts and command logs are written under the configured scratch
+directory.
+
+For verification before commit, stage the complete candidate and pass
+`verify --staged` to the same lineup command. After committing, run
+`python -B tools/verify.py bind-staged` to attach the result to a clean commit
+with the exact tested tree and parent.
+
+The Windows runner scans Cargo manifests and lockfiles for prohibited SQLite
+dependencies, validates the checked-in semantic profile and baseline, runs
+locked Clippy for all targets with warnings denied, and runs the full locked
+Cargo test suite.
 
 ## Semantic Quality Controls
 
@@ -71,5 +93,3 @@ To verify all declared architectural budgets and compare against the committed b
 ```sh
 semantic-profiler check . --require-profile --base semantic-baseline.json
 ```
-
-CI (`.github/workflows/ci.yml`) enforces `[lints]` via `cargo clippy --locked --all-targets -- -D warnings`, runs `cargo test --locked`, enforces the zero-SQLite dependency policy, and validates `semantic-profile.json` and `semantic-baseline.json` invariants on every push and pull request.

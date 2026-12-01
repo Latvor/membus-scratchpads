@@ -138,13 +138,14 @@ def verify(staged):
     receipt_path.unlink(missing_ok=True)
     output = Path(tempfile.mkdtemp(prefix="verify-", dir=directory))
     env = dict(os.environ, TEMP=str(output), TMP=str(output), TMPDIR=str(output))
+    jobs = env.get("CARGO_BUILD_JOBS", "8")
     tools = read_tools()
     manifests = check_cargo_policy()
     commands = (
         ("semantic-controls", ("pwsh", "-NoProfile", "-NonInteractive", "-File",
                                "tools/check-semantic-controls.ps1")),
-        ("clippy", ("cargo", "clippy", "--locked", "--all-targets", "-j", "8", "--", "-D", "warnings")),
-        ("tests", ("cargo", "test", "--locked", "--no-fail-fast", "-j", "8")),
+        ("clippy", ("cargo", "clippy", "--locked", "--all-targets", "-j", jobs, "--", "-D", "warnings")),
+        ("tests", ("cargo", "test", "--locked", "--no-fail-fast", "-j", jobs)),
     )
     checks = {"cargo-policy": {"exit": 0, "manifests": manifests}}
     for name, command in commands:

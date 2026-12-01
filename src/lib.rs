@@ -1,6 +1,7 @@
 //! Exact-ID scratch documents. Only explicit owner closure witnesses can end holds.
 //! The v2 resident adapter (`v2_resident`) builds directly on `membus` v2 atomic
 //! transactions, `CF_BLOB` CAS bodies, and `idx_edge` reverse holder-to-document edges.
+pub mod run_artifacts;
 pub mod v2_resident;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -309,6 +310,12 @@ pub struct Core<B: Backend> {
     pub backend: B,
     pub capacity: Capacity,
 }
+
+enum WritePhase<'a> {
+    Growth(&'a str),
+    Closure(&'a str),
+}
+
 impl<B: Backend> Core<B> {
     pub fn new(backend: B, capacity: Capacity, selected_digest: &str) -> Result<Self> {
         if selected_digest != CONTRACT_SHA256 || contract_digest() != CONTRACT_SHA256 {
@@ -333,7 +340,6 @@ impl<B: Backend> Core<B> {
         }
         Ok(Some(Snapshot { version, record }))
     }
-    #[allow(clippy::too_many_arguments)]
     fn put<T: Serialize>(
         &mut self,
         k: &str,
@@ -341,9 +347,12 @@ impl<B: Backend> Core<B> {
         old: Option<&Snapshot<T>>,
         value: T,
         req: &Request,
-        phase: &str,
-        closure: bool,
+        phase: WritePhase<'_>,
     ) -> Result<u64> {
+        let (phase, closure) = match phase {
+            WritePhase::Growth(phase) => (phase, false),
+            WritePhase::Closure(phase) => (phase, true),
+        };
         let bytes = Self::encoded(kind, old, &value, req, !closure)?;
         self.capacity.charge(bytes.len(), old.is_none(), closure)?;
         // Phase identities are deterministic, stable across reconnect/epoch/dedup expiry.
@@ -517,7 +526,7 @@ impl<B: Backend> Core<B> {
                     registration_ref: registration_ref.clone(),
                     closure_ref: None,
                 };
-                let n = self.put(&k, "holder", None, v, req, "holder", false)?;
+                let n = self.put(&k, "holder", None, v, req, WritePhase::Growth("holder"))?;
                 Ok(Self::outcome(n, false))
             }
             Action::HolderClose {
@@ -574,8 +583,7 @@ impl<B: Backend> Core<B> {
                     Some(&s),
                     v,
                     req,
-                    "document",
-                    false,
+                    WritePhase::Growth("document"),
                 )?;
                 Ok(Self::outcome(n, false))
             }
@@ -613,8 +621,7 @@ impl<B: Backend> Core<B> {
                     Some(&s),
                     v,
                     req,
-                    "document",
-                    true,
+                    WritePhase::Closure("document"),
                 )?;
                 Ok(Self::outcome(n, false))
             }
@@ -649,8 +656,7 @@ impl<B: Backend> Core<B> {
             Some(&s),
             v,
             req,
-            "holder",
-            true,
+            WritePhase::Closure("holder"),
         )?;
         Ok(Self::outcome(n, false))
     }
@@ -690,7 +696,7 @@ impl<B: Backend> Core<B> {
             bound_sessions: bound,
             closure_ref: None,
         };
-        let n = self.put(&k, "alias", None, v.clone(), req, "alias", false)?;
+        let n = self.put(&k, "alias", None, v.clone(), req, WritePhase::Growth("alias"))?;
         self.alias_postcheck(n, &v)
     }
 
@@ -730,8 +736,7 @@ impl<B: Backend> Core<B> {
             Some(&s),
             v.clone(),
             req,
-            "alias",
-            false,
+            WritePhase::Growth("alias"),
         )?;
         let _ = n;
         self.binding_postcheck(token, session)
@@ -775,8 +780,7 @@ impl<B: Backend> Core<B> {
             Some(&s),
             v,
             req,
-            "alias",
-            true,
+            WritePhase::Closure("alias"),
         )?;
         Ok(Self::outcome(n, false))
     }
@@ -812,8 +816,7 @@ impl<B: Backend> Core<B> {
             Some(&s),
             v,
             req,
-            "alias",
-            true,
+            WritePhase::Closure("alias"),
         )?;
         Ok(Self::outcome(n, false))
     }
@@ -941,7 +944,7 @@ impl<B: Backend> Core<B> {
             if intent.is_none() {
                 let pending = Intent { request: req.clone(), completed: false };
                 Self::encoded("pin_intent", None, &pending, req, true)?;
-                let n = self.put(&ik, "pin_intent", None, pending, req, "intent-create", false)?;
+                let n = self.put(&ik, "pin_intent", None, pending, req, WritePhase::Growth("intent-create"))?;
                 intent = self.load(&ik, "pin_intent")?;
                 if intent.as_ref().map(|i| i.version) != Some(n) {
                     return Err(Error::ReconciliationRequired);
@@ -953,8 +956,7 @@ impl<B: Backend> Core<B> {
                 existing.as_ref(),
                 v,
                 req,
-                "document",
-                false,
+                WritePhase::Growth("document"),
             )?;
         }
         // Durable intent survives any interruption between CAS and this exact-token postcheck.
@@ -979,8 +981,7 @@ impl<B: Backend> Core<B> {
                             Some(&s),
                             v,
                             req,
-                            &format!("postcheck-{}", s.version),
-                            true,
+                            WritePhase::Closure(&format!("postcheck-{}", s.version)),
                         )?;
                     }
                     return Err(if body.is_some() {
@@ -1024,8 +1025,7 @@ impl<B: Backend> Core<B> {
                         completed: true,
                     },
                     req,
-                    "intent-complete",
-                    false,
+                    WritePhase::Growth("intent-complete"),
                 )?;
             }
             Ok(Self::outcome(s.version, false))
@@ -1074,8 +1074,7 @@ impl<B: Backend> Core<B> {
             Some(&s),
             v,
             req,
-            "document",
-            true,
+            WritePhase::Closure("document"),
         )?;
         Ok(Self::outcome(n, sealed))
     }

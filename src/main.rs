@@ -1,10 +1,12 @@
 //! Local CLI. Reads only explicitly named input files and an explicit membus v2 endpoint.
 use membus_scratchpads::{
+    run_artifacts::{ArtifactRun, RunPolicy},
     v2_resident::{ScratchpadsV2, MAX_BODY_V2},
     *,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 type Options = BTreeMap<String, Vec<String>>;
 
@@ -29,7 +31,23 @@ const KNOWN_FLAGS: &[&str] = &[
     "registration-ref",
     "closure-ref",
     "bound-session",
+    "scratch-root",
+    "disk-budget-bytes",
+    "artifact-limit",
+    "retention-ms",
+    "artifact-file",
+    "consumption-ref",
 ];
+
+const ARTIFACT_HELP: &str = "scratch artifact init RUN --disk-budget-bytes N --artifact-limit N --retention-ms N [artifact flags]
+scratch artifact usage|reap RUN [artifact flags]
+scratch artifact put RUN ARTIFACT --artifact-file FILE [artifact flags]
+scratch artifact get RUN ARTIFACT [artifact flags]
+scratch artifact consume RUN ARTIFACT --consumption-ref REF [artifact flags]
+Artifact flags require --scratch-root DIR --caller CLAIM --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256.
+Use a private scratch root and one resident for that root. Put reserves logical payload bytes before copying.
+Get writes verified bytes to stdout. A successful consumer explicitly acknowledges with consume.
+Schedule reap for each run to unlink expired files and recover interrupted writes.";
 
 #[derive(Debug)]
 enum CliError {
@@ -53,6 +71,22 @@ enum Command {
         capacity: Capacity,
         request: Request,
     },
+    Artifact {
+        endpoint: membus::Endpoint,
+        root: PathBuf,
+        run: String,
+        caller: String,
+        operation: ArtifactOperation,
+    },
+}
+
+enum ArtifactOperation {
+    Init(RunPolicy),
+    Usage,
+    Put(String, PathBuf),
+    Get(String),
+    Consume(String, String),
+    Reap,
 }
 
 fn flag<'a>(m: &'a Options, name: &str) -> std::result::Result<&'a str, String> {
@@ -159,7 +193,8 @@ fn flag_arity(name: &str) -> Option<usize> {
     match name {
         "pipe" | "endpoint" | "contract-digest" | "caller" | "op-id" | "expected"
         | "growth-bytes" | "closure-bytes" | "new-keys" | "id" | "text-file"
-        | "registration-ref" | "closure-ref" => Some(1),
+        | "registration-ref" | "closure-ref" | "scratch-root" | "disk-budget-bytes"
+        | "artifact-limit" | "retention-ms" | "artifact-file" | "consumption-ref" => Some(1),
         "holder-session" | "holder-alias" | "session" | "alias" => Some(2),
         "bound-session" => None,
         _ => None,
@@ -414,6 +449,58 @@ fn parse_action(
     Ok(action)
 }
 
+fn parse_artifact(
+    positional: &[String],
+    options: &Options,
+    endpoint: membus::Endpoint,
+) -> std::result::Result<Command, String> {
+    let verb = positional.get(1).ok_or("missing artifact operation")?;
+    let (count, extra): (_, &[&str]) = match verb.as_str() {
+        "init" => (3, &["disk-budget-bytes", "artifact-limit", "retention-ms"]),
+        "usage" | "reap" => (3, &[]),
+        "put" => (4, &["artifact-file"]),
+        "get" => (4, &[]),
+        "consume" => (4, &["consumption-ref"]),
+        _ => return Err(format!("unknown artifact operation: {verb}")),
+    };
+    check_positionals(positional, count)?;
+    let mut allowed = vec![
+        "pipe",
+        "endpoint",
+        "contract-digest",
+        "scratch-root",
+        "caller",
+    ];
+    allowed.extend_from_slice(extra);
+    check_allowed_flags(options, &allowed)?;
+    let operation = match verb.as_str() {
+        "init" => ArtifactOperation::Init(RunPolicy {
+            disk_budget_bytes: number(options, "disk-budget-bytes")?,
+            artifact_limit: number(options, "artifact-limit")?,
+            retention_ms: number(options, "retention-ms")?,
+        }),
+        "usage" => ArtifactOperation::Usage,
+        "reap" => ArtifactOperation::Reap,
+        "put" => ArtifactOperation::Put(
+            positional[3].clone(),
+            flag(options, "artifact-file")?.into(),
+        ),
+        "get" => ArtifactOperation::Get(positional[3].clone()),
+        "consume" => ArtifactOperation::Consume(
+            positional[3].clone(),
+            flag(options, "consumption-ref")?.into(),
+        ),
+        _ => unreachable!("artifact operation already validated"),
+    };
+    Ok(Command::Artifact {
+        endpoint,
+        root: flag(options, "scratch-root")?.into(),
+        run: positional[2].clone(),
+        caller: flag(options, "caller")?.into(),
+        operation,
+    })
+}
+
 fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
     if args.len() == 1 && args[0] == "contract" {
         return Ok(Command::Contract);
@@ -443,6 +530,7 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
         "alias",
     ];
     match verb.as_str() {
+        "artifact" => return parse_artifact(&positional, &options, endpoint),
         "get" | "status" => {
             check_positionals(&positional, 2)?;
             check_allowed_flags(&options, READ_FLAGS)?;
@@ -480,6 +568,34 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
     })
 }
 
+async fn run_artifact(
+    endpoint: membus::Endpoint,
+    root: PathBuf,
+    run: String,
+    caller: String,
+    operation: ArtifactOperation,
+) -> Result<()> {
+    let client = membus::Client::connect(&endpoint)
+        .await
+        .map_err(|e| Error::Unavailable(e.to_string()))?;
+    let artifacts = ArtifactRun::new(client, v2_resident::DEFAULT_NAMESPACE, &root, &run, &caller)?;
+    let output = match operation {
+        ArtifactOperation::Init(policy) => serde_json::to_string(&artifacts.init(policy).await?),
+        ArtifactOperation::Usage => serde_json::to_string(&artifacts.usage().await?),
+        ArtifactOperation::Reap => serde_json::to_string(&artifacts.reap().await?),
+        ArtifactOperation::Put(id, path) => {
+            let file = std::fs::File::open(path).map_err(|e| Error::Unavailable(e.to_string()))?;
+            serde_json::to_string(&artifacts.publish(&id, file).await?)
+        }
+        ArtifactOperation::Get(id) => return artifacts.copy_to(&id, std::io::stdout()).await,
+        ArtifactOperation::Consume(id, reference) => {
+            serde_json::to_string(&artifacts.consume(&id, &reference).await?)
+        }
+    };
+    println!("{}", output.map_err(|_| Error::Corrupt)?);
+    Ok(())
+}
+
 fn run() -> std::result::Result<(), CliError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = parse_cli(&args).map_err(CliError::Usage)?;
@@ -489,7 +605,7 @@ fn run() -> std::result::Result<(), CliError> {
             Ok(())
         }
         Command::Help => {
-            println!("{HELP}");
+            println!("{HELP}\n{ARTIFACT_HELP}");
             Ok(())
         }
         Command::Get { endpoint, doc_id } => {
@@ -552,6 +668,20 @@ fn run() -> std::result::Result<(), CliError> {
             })?;
             println!("{output}");
             Ok(())
+        }
+        Command::Artifact {
+            endpoint,
+            root,
+            run,
+            caller,
+            operation,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            rt.block_on(run_artifact(endpoint, root, run, caller, operation))
+                .map_err(|e| CliError::Runtime(e.to_string()))
         }
     }
 }

@@ -28,7 +28,7 @@
     },
     {
       "name": "resident",
-      "globs": ["src/v2_resident.rs"]
+      "globs": ["src/v2_resident.rs", "src/run_artifacts.rs"]
     },
     {
       "name": "verification",

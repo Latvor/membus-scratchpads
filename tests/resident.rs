@@ -19,6 +19,7 @@ use membus::{
 };
 use membus_scratchpads::{
     document_key,
+    run_artifacts::{ArtifactRun, Consumption, ReapResult, RunPolicy, RunUsage},
     v2_resident::{DocumentV2, ScratchpadsV2, DEFAULT_NAMESPACE},
     Action, Capacity, Error, Holder, Record, Request, Token, MAX_BODY,
 };
@@ -84,6 +85,278 @@ fn req(op_id: &str, action: Action) -> Request {
         caller: "owner-scope".into(),
         action,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn artifact_cli_budget_and_consumption_reap_use_durable_run_state() {
+    use std::process::Command;
+
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let input = TempDir::new().unwrap();
+    let source = input.path().join("input");
+    let bytes = b"\x00\xff\n";
+    std::fs::write(&source, bytes).unwrap();
+    let Endpoint::Tcp(address) = env.endpoint() else {
+        panic!("expected loopback test endpoint");
+    };
+    let invoke = |args: &[&str], caller: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_scratch"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command
+            .args(["artifact"])
+            .args(args)
+            .args([
+                "--endpoint",
+                &format!("tcp://{address}"),
+                "--contract-digest",
+            ])
+            .arg(membus_scratchpads::contract_digest())
+            .arg("--scratch-root")
+            .arg(root.path())
+            .args(["--caller", caller])
+            .output()
+            .unwrap()
+    };
+    let owner = "run-owner";
+    let run = "run";
+    let first = "../output";
+    let second = "other";
+    let put = |id| {
+        invoke(
+            &["put", run, id, "--artifact-file", source.to_str().unwrap()],
+            owner,
+        )
+    };
+    let usage =
+        || serde_json::from_slice::<RunUsage>(&invoke(&["usage", run], owner).stdout).unwrap();
+    let reap =
+        || serde_json::from_slice::<ReapResult>(&invoke(&["reap", run], owner).stdout).unwrap();
+    let init = invoke(
+        &[
+            "init",
+            run,
+            "--disk-budget-bytes",
+            "3",
+            "--artifact-limit",
+            "2",
+            "--retention-ms",
+            "0",
+        ],
+        owner,
+    );
+    assert!(init.status.success(), "{:?}", init);
+    let published = put(first);
+    assert!(published.status.success(), "{:?}", published);
+    assert_eq!(published.stdout, put(first).stdout);
+    assert_eq!(usage().charged_bytes, 3);
+    assert_eq!(usage().artifact_count, 1);
+    let refused = put(second);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&refused.stderr).trim(), "Capacity");
+    assert_eq!(reap(), ReapResult::default());
+    assert_eq!(invoke(&["get", run, first], owner).stdout, bytes);
+    assert_eq!(
+        invoke(&["get", run, first], "other-owner").status.code(),
+        Some(1)
+    );
+
+    let run_name =
+        membus_scratchpads::digest(&serde_json::to_vec(&(DEFAULT_NAMESPACE, run)).unwrap());
+    let run_dir = root.path().join(run_name);
+    let payload = run_dir.join(membus_scratchpads::digest(first.as_bytes()));
+    assert_eq!(std::fs::read(&payload).unwrap(), bytes);
+    let untouched = run_dir.join("unregistered");
+    std::fs::write(&untouched, b"untouched").unwrap();
+    let consume = || {
+        invoke(
+            &["consume", run, first, "--consumption-ref", "receiver/1"],
+            owner,
+        )
+    };
+    let receipt = consume();
+    assert!(receipt.status.success(), "{:?}", receipt);
+    let parsed: Consumption = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(parsed.expires_at_ms, parsed.consumed_at_ms);
+    assert_eq!(invoke(&["get", run, first], owner).status.code(), Some(1));
+    assert_eq!(
+        reap(),
+        ReapResult {
+            expired: 1,
+            abandoned: 0,
+            released_bytes: 3
+        }
+    );
+    assert!(!payload.exists());
+    assert_eq!(std::fs::read(untouched).unwrap(), b"untouched");
+    assert_eq!(reap(), ReapResult::default());
+    assert_eq!(receipt.stdout, consume().stdout);
+    assert_eq!(
+        invoke(
+            &["consume", run, first, "--consumption-ref", "receiver/2"],
+            owner
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    assert_eq!(put(first).status.code(), Some(1));
+    assert_eq!(usage().charged_bytes, 0);
+    assert!(put(second).status.success());
+}
+
+#[tokio::test]
+async fn artifact_admission_serializes_independent_clients_and_preserves_unexpired_payload() {
+    use std::fs::File;
+
+    let env = TestEnv::start().await;
+    let files = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let path = files.path().join("payload");
+    std::fs::write(&path, b"1234").unwrap();
+    let open_run = |client, root: &std::path::Path| {
+        ArtifactRun::new(client, DEFAULT_NAMESPACE, root, "case", "owner").unwrap()
+    };
+    let a = open_run(Client::connect(&env.endpoint()).await.unwrap(), root.path());
+    let b = open_run(Client::connect(&env.endpoint()).await.unwrap(), root.path());
+    let policy = RunPolicy {
+        disk_budget_bytes: 4,
+        artifact_limit: 5,
+        retention_ms: 3_600_000,
+    };
+    a.init(policy).await.unwrap();
+    let (first, second) = tokio::join!(
+        a.publish("first", File::open(&path).unwrap()),
+        b.publish("second", File::open(&path).unwrap()),
+    );
+    let winner = match (first, second) {
+        (Ok(winner), Err(Error::Capacity)) | (Err(Error::Capacity), Ok(winner)) => winner,
+        pair => panic!("expected one admission: {pair:?}"),
+    };
+    assert_eq!(a.init(policy).await.unwrap().artifact_count, 1);
+    assert_eq!(
+        b.init(RunPolicy {
+            disk_budget_bytes: 5,
+            ..policy
+        })
+        .await,
+        Err(Error::OperationMismatch)
+    );
+    assert_eq!(
+        open_run(
+            Client::connect(&env.endpoint()).await.unwrap(),
+            files.path()
+        )
+        .usage()
+        .await,
+        Err(Error::Conflict)
+    );
+    let receipt = b.consume(&winner.id, "receipt").await.unwrap();
+    assert_eq!(receipt.expires_at_ms - receipt.consumed_at_ms, 3_600_000);
+    assert_eq!(a.consume(&winner.id, "receipt").await.unwrap(), receipt);
+    assert_eq!(a.reap().await.unwrap(), ReapResult::default());
+    assert_eq!(a.usage().await.unwrap().charged_bytes, 4);
+    let output = files.path().join("delivered");
+    a.copy_to(&winner.id, File::create(&output).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(output).unwrap(), b"1234");
+}
+
+#[tokio::test]
+async fn artifact_reap_recovers_reservations_and_retries_failed_unlinks() {
+    use std::fs::{self, File};
+
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let files = TempDir::new().unwrap();
+    let client = Client::connect(&env.endpoint()).await.unwrap();
+    let run = ArtifactRun::new(
+        client.clone(),
+        DEFAULT_NAMESPACE,
+        root.path(),
+        "case",
+        "owner",
+    )
+    .unwrap();
+    let policy = RunPolicy {
+        disk_budget_bytes: 4,
+        artifact_limit: 2,
+        retention_ms: 0,
+    };
+    run.init(policy).await.unwrap();
+    let run_hash =
+        membus_scratchpads::digest(&serde_json::to_vec(&(DEFAULT_NAMESPACE, "case")).unwrap());
+    let id = "reserved";
+    let file_hash = membus_scratchpads::digest(id.as_bytes());
+    let directory = root.path().join(&run_hash);
+    let payload_path = directory.join(&file_hash);
+    let run_key = format!("artifact-run/v1/{run_hash}");
+    let artifact_key = format!("run-artifact/v1/{run_hash}/{file_hash}");
+
+    // Reproduce a crash after a durable reservation and a partial file write.
+    let stored = client
+        .get(DEFAULT_NAMESPACE, run_key.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut row: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+    row["usage"]["charged_bytes"] = 4.into();
+    row["usage"]["artifact_count"] = 1.into();
+    client
+        .cas(
+            DEFAULT_NAMESPACE,
+            run_key.as_bytes(),
+            &serde_json::to_vec(&row).unwrap(),
+            Ack::Flush,
+            ExpectedVersion::Version(stored.meta.version),
+        )
+        .await
+        .unwrap();
+    client
+        .put(
+            DEFAULT_NAMESPACE,
+            artifact_key.as_bytes(),
+            br#"{"id":"reserved","bytes":4,"state":"Writing"}"#,
+            Ack::Flush,
+        )
+        .await
+        .unwrap();
+    fs::write(&payload_path, b"12").unwrap();
+    assert_eq!(
+        run.reap().await.unwrap(),
+        ReapResult {
+            expired: 0,
+            abandoned: 1,
+            released_bytes: 4
+        }
+    );
+    assert!(!payload_path.exists());
+    assert_eq!(run.usage().await.unwrap().artifact_count, 0);
+
+    let source = files.path().join("input");
+    fs::write(&source, b"1234").unwrap();
+    run.publish(id, File::open(&source).unwrap()).await.unwrap();
+    run.consume(id, "received").await.unwrap();
+    fs::remove_file(&payload_path).unwrap();
+    fs::create_dir(&payload_path).unwrap();
+    assert_eq!(run.reap().await, Err(Error::Corrupt));
+    assert!(payload_path.is_dir());
+    assert_eq!(run.usage().await.unwrap().charged_bytes, 4);
+    fs::remove_dir(&payload_path).unwrap();
+    assert_eq!(
+        run.reap().await.unwrap(),
+        ReapResult {
+            expired: 1,
+            abandoned: 0,
+            released_bytes: 4
+        }
+    );
+    assert_eq!(run.usage().await.unwrap().charged_bytes, 0);
 }
 
 #[tokio::test]

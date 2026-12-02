@@ -1605,6 +1605,7 @@ dependencies = [
 name = "membus-scratchpads"
 version = "0.2.0"
 dependencies = [
+ "fs4",
  "membus",
  "serde",
  "serde_json",

@@ -227,6 +227,15 @@ mod tests {
     }
 }
 
+/// Exact stored size and write time of one resident metadata edition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredStat {
+    /// Exact byte length of the stored metadata record value.
+    pub stored_bytes: u64,
+    /// Membus write time of this edition, in Unix epoch milliseconds.
+    pub written_at_ms: u64,
+}
+
 /// Hydrated v2 document metadata paired with its verified raw binary body (if unsealed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentBody {
@@ -417,6 +426,14 @@ impl ScratchpadsV2 {
         key: &str,
         kind: &str,
     ) -> Result<Option<Snapshot<T>>> {
+        Ok(self.load_stat(key, kind).await?.map(|(s, _)| s))
+    }
+
+    async fn load_stat<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        kind: &str,
+    ) -> Result<Option<(Snapshot<T>, StoredStat)>> {
         let Some(stored) = self
             .client
             .get(&self.namespace, key.as_bytes())
@@ -437,20 +454,58 @@ impl ScratchpadsV2 {
         {
             return Err(Error::Incompatible);
         }
-        Ok(Some(Snapshot {
+        let stat = StoredStat {
+            stored_bytes: stored.value.len() as u64,
+            written_at_ms: stored.meta.ts_ms,
+        };
+        let snapshot = Snapshot {
             version: stored.meta.version,
             record,
-        }))
+        };
+        Ok(Some((snapshot, stat)))
     }
 
     /// Read document metadata (`DocumentV2`) without hydrating the binary body from `CF_BLOB`.
     pub async fn document(&self, id: &str) -> Result<Snapshot<DocumentV2>> {
-        let s: Snapshot<DocumentV2> = self
-            .load(&document_key(id)?, "document")
+        Ok(self.document_stat(id).await?.0)
+    }
+
+    /// Read document metadata with the exact stored size and write time of the same edition.
+    pub async fn document_stat(&self, id: &str) -> Result<(Snapshot<DocumentV2>, StoredStat)> {
+        let (s, stat): (Snapshot<DocumentV2>, _) = self
+            .load_stat(&document_key(id)?, "document")
             .await?
             .ok_or(Error::NotFound)?;
         validate_document_v2(id, &s.record.value)?;
-        Ok(s)
+        Ok((s, stat))
+    }
+
+    /// Read a holder's explicit closure witness with the stored stat of the same edition.
+    /// An absent holder is [`Error::UnknownHolder`], which is retention and never closure.
+    pub async fn holder_closure_stat(&self, h: &Holder) -> Result<(Option<String>, StoredStat)> {
+        h.validate()?;
+        match h {
+            Holder::Session(t) => {
+                let (s, stat): (Snapshot<SessionHolder>, _) = self
+                    .load_stat(&t.key("holder")?, "holder")
+                    .await?
+                    .ok_or(Error::UnknownHolder)?;
+                if s.record.value.token != *t {
+                    return Err(Error::Corrupt);
+                }
+                Ok((s.record.value.closure_ref, stat))
+            }
+            Holder::Alias(t) => {
+                let (s, stat): (Snapshot<Alias>, _) = self
+                    .load_stat(&t.key("alias")?, "alias")
+                    .await?
+                    .ok_or(Error::UnknownHolder)?;
+                if s.record.value.token != *t {
+                    return Err(Error::Corrupt);
+                }
+                Ok((s.record.value.closure_ref, stat))
+            }
+        }
     }
 
     /// Read document metadata AND hydrate its SHA-256-verified raw binary body from `CF_BLOB`.

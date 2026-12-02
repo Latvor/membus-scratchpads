@@ -18,8 +18,14 @@ use membus::{
     StorageEngine,
 };
 use membus_scratchpads::{
+    disk_telemetry::{
+        session_reclaim_plan, session_telemetry, ClassTotals, RetentionClass, WatermarkAdvisory,
+        WatermarkLevel,
+    },
     document_key,
-    run_artifacts::{ArtifactRun, Consumption, ReapResult, RunPolicy, RunUsage},
+    run_artifacts::{
+        ArtifactRun, Consumption, DirectoryFootprint, ReapResult, RunPolicy, RunUsage,
+    },
     v2_resident::{DocumentV2, ScratchpadsV2, DEFAULT_NAMESPACE},
     Action, Capacity, Error, Holder, Record, Request, Token, MAX_BODY,
 };
@@ -1278,4 +1284,301 @@ async fn capacity_refusal_writes_zero_cas_blobs_on_create_and_update() {
             .expect("has_cas_blob"),
         "refused Update leaked CAS blob into CF_BLOB"
     );
+}
+
+async fn stored_len(core: &ScratchpadsV2, doc_id: &str) -> u64 {
+    core.client()
+        .get(DEFAULT_NAMESPACE, document_key(doc_id).unwrap().as_bytes())
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .len() as u64
+}
+
+#[tokio::test]
+async fn session_footprint_classifies_holds_and_reclaim_plan_reads_only() {
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+    let (a, b) = (Token::new("session-a", "g1"), Token::new("session-b", "g1"));
+    for (op, token) in [("register-a", &a), ("register-b", &b)] {
+        let register = Action::HolderRegister {
+            token: token.clone(),
+            registration_ref: "registered".into(),
+        };
+        core.execute(&req(op, register)).await.unwrap();
+    }
+    let (holder_a, holder_b) = (Holder::Session(a.clone()), Holder::Session(b.clone()));
+    let solo_body = vec![7u8; MAX_BODY + 4];
+    let create = |doc: &str, body: &[u8]| Action::Create {
+        doc_id: doc.into(),
+        holder: holder_a.clone(),
+        body_bytes: body.to_vec(),
+    };
+    core.execute(&req("create-solo", create("solo", &solo_body)))
+        .await
+        .unwrap();
+    let shared = core
+        .execute(&req("create-shared", create("shared", b"shared")))
+        .await
+        .unwrap();
+    let pin = Action::Pin {
+        doc_id: "shared".into(),
+        expected: shared.version,
+        holder: holder_b.clone(),
+    };
+    core.execute(&req("pin-shared", pin)).await.unwrap();
+    let solo_bytes = solo_body.len() as u64 + stored_len(&core, "solo").await;
+    let shared_bytes = 6 + stored_len(&core, "shared").await;
+
+    let active = session_telemetry(&core, &holder_a, u64::MAX).await.unwrap();
+    assert_eq!(active.class, RetentionClass::Active);
+    assert_eq!(
+        active.footprint.active,
+        ClassTotals {
+            count: 2,
+            bytes: solo_bytes + shared_bytes
+        }
+    );
+    assert_eq!(active.footprint.total, active.footprint.active);
+    // Enumeration follows encoded document keys, so compare as a set.
+    let pads: BTreeSet<_> = active
+        .scratchpads
+        .iter()
+        .map(|p| (p.doc_id.as_str(), p.body_bytes, p.other_open_pins))
+        .collect();
+    let expected = [("shared", 6, 1), ("solo", MAX_BODY as u64 + 4, 0)];
+    assert_eq!(pads, BTreeSet::from(expected));
+
+    // An idle, unfinished holder is labelled idle and is never a reclaim candidate.
+    let idle = session_telemetry(&core, &holder_a, 0).await.unwrap();
+    assert_eq!(idle.class, RetentionClass::IdleUnfinished);
+    assert_eq!(idle.footprint.idle_unfinished, active.footprint.active);
+    let open_plan = session_reclaim_plan(&core, &holder_a).await.unwrap();
+    assert!(open_plan.dry_run && open_plan.candidates.is_empty());
+    assert_eq!(open_plan.retained.total.count, 2);
+    assert_eq!(
+        session_telemetry(&core, &Holder::Session(Token::new("ghost", "g1")), 0).await,
+        Err(Error::UnknownHolder)
+    );
+
+    let closing = Action::HolderClose {
+        token: a.clone(),
+        expected: core.holder(&a).await.unwrap().version,
+        closure_ref: "a-done".into(),
+    };
+    core.execute(&req("close-a", closing)).await.unwrap();
+    let before = [
+        core.document("solo").await.unwrap(),
+        core.document("shared").await.unwrap(),
+    ];
+    let completed = session_telemetry(&core, &holder_a, 0).await.unwrap();
+    assert_eq!(completed.class, RetentionClass::OwnerCompleted);
+    assert_eq!(completed.closure_ref.as_deref(), Some("a-done"));
+    assert_eq!(completed.footprint.owner_completed.count, 2);
+    let sealable: BTreeSet<_> = completed
+        .scratchpads
+        .iter()
+        .map(|p| (p.doc_id.as_str(), p.reconcile_would_seal))
+        .collect();
+    assert_eq!(
+        sealable,
+        BTreeSet::from([("shared", false), ("solo", true)])
+    );
+
+    let plan = session_reclaim_plan(&core, &holder_a).await.unwrap();
+    assert!(plan.dry_run);
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].id, "solo");
+    assert_eq!(plan.candidates[0].evidence, "holder-closure:a-done");
+    assert_eq!(plan.reclaimable_now_bytes, MAX_BODY as u64 + 4);
+    assert_eq!(plan.retained.owner_completed.count, 1);
+    assert!(session_reclaim_plan(&core, &holder_b)
+        .await
+        .unwrap()
+        .candidates
+        .is_empty());
+
+    // Producing telemetry and plans changed no document and released no body.
+    let after = [
+        core.document("solo").await.unwrap(),
+        core.document("shared").await.unwrap(),
+    ];
+    assert_eq!(before, after);
+    let body = core.get_document_with_body("solo").await.unwrap();
+    assert_eq!(body.body_bytes.as_deref(), Some(solo_body.as_slice()));
+
+    // Only the explicit reconcile seals the candidate it named.
+    let reconcile = Action::Reconcile {
+        doc_id: "solo".into(),
+        expected: after[0].version,
+    };
+    let sealed = core
+        .execute(&req("reconcile-solo", reconcile))
+        .await
+        .unwrap();
+    assert!(sealed.sealed);
+    let remaining = session_telemetry(&core, &holder_a, 0).await.unwrap();
+    assert_eq!(remaining.scratchpads.len(), 1);
+    assert_eq!(remaining.scratchpads[0].doc_id, "shared");
+}
+
+#[tokio::test]
+async fn run_footprint_and_reclaim_plan_offer_only_consumed_payloads_and_change_nothing() {
+    use std::fs::{self, File};
+
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let files = TempDir::new().unwrap();
+    let open = |run: &'static str, retention_ms| {
+        let endpoint = env.endpoint();
+        let root = root.path().to_path_buf();
+        async move {
+            let client = Client::connect(&endpoint).await.unwrap();
+            let run = ArtifactRun::new(client, DEFAULT_NAMESPACE, &root, run, "owner").unwrap();
+            let policy = RunPolicy {
+                disk_budget_bytes: 64,
+                artifact_limit: 8,
+                retention_ms,
+            };
+            run.init(policy).await.unwrap();
+            run
+        }
+    };
+    let source = |name: &str, bytes: &[u8]| {
+        let path = files.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        File::open(path).unwrap()
+    };
+    let run_dir = |run: &str| {
+        let hash =
+            membus_scratchpads::digest(&serde_json::to_vec(&(DEFAULT_NAMESPACE, run)).unwrap());
+        root.path().join(hash)
+    };
+
+    let run = open("loop", 0).await;
+    run.publish("consumed", source("c", b"0123456789"))
+        .await
+        .unwrap();
+    run.publish("unfinished", source("u", b"abcd"))
+        .await
+        .unwrap();
+    run.consume("consumed", "receiver/1").await.unwrap();
+    let directory = run_dir("loop");
+    fs::write(directory.join("stray"), b"xyz").unwrap();
+    let lock_bytes = fs::metadata(directory.join(".lock")).unwrap().len();
+
+    let active = run.footprint(u64::MAX, 0).await.unwrap();
+    assert_eq!(active.footprint.active, ClassTotals { count: 1, bytes: 4 });
+    assert_eq!(active.footprint.idle_unfinished, ClassTotals::default());
+    assert_eq!(
+        active.footprint.owner_completed,
+        ClassTotals {
+            count: 1,
+            bytes: 10
+        }
+    );
+    assert_eq!(active.usage.charged_bytes, active.footprint.total.bytes);
+    assert_eq!(
+        active.directory,
+        DirectoryFootprint {
+            file_count: 4,
+            file_bytes: 10 + 4 + 3 + lock_bytes,
+            untracked_entries: 1,
+            untracked_bytes: 3,
+            missing_payloads: 0,
+        }
+    );
+    assert_eq!(active.watermark.level, WatermarkLevel::Ok);
+    let idle = run.footprint(0, u64::MAX).await.unwrap();
+    assert_eq!(
+        idle.footprint.idle_unfinished,
+        ClassTotals { count: 1, bytes: 4 }
+    );
+    assert_eq!(idle.watermark.level, WatermarkLevel::Warning);
+
+    let plan = run.reclaim_plan(0).await.unwrap();
+    assert!(plan.dry_run);
+    let offered: Vec<_> = plan
+        .candidates
+        .iter()
+        .map(|c| (c.id.as_str(), c.bytes, c.evidence.as_str(), c.eligible_now))
+        .collect();
+    assert_eq!(offered, [("consumed", 10, "consumption:receiver/1", true)]);
+    assert_eq!(
+        (plan.reclaimable_now_bytes, plan.reclaimable_later_bytes),
+        (10, 0)
+    );
+    assert_eq!(plan.retained.total, ClassTotals { count: 1, bytes: 4 });
+    assert!(plan.watermark.is_some());
+
+    // The dry run unlinked nothing and kept the budget charged.
+    let unchanged = run.footprint(u64::MAX, 0).await.unwrap();
+    assert_eq!(
+        (unchanged.footprint, unchanged.directory, unchanged.usage),
+        (active.footprint, active.directory, active.usage)
+    );
+
+    // An explicit reap releases exactly what the plan offered and keeps the rest.
+    assert_eq!(
+        run.reap().await.unwrap().released_bytes,
+        plan.reclaimable_now_bytes
+    );
+    let reaped = run.footprint(0, 0).await.unwrap();
+    assert_eq!(reaped.tombstones, 1);
+    assert_eq!(reaped.footprint.owner_completed, ClassTotals::default());
+    assert_eq!(
+        reaped.footprint.idle_unfinished,
+        ClassTotals { count: 1, bytes: 4 }
+    );
+    assert_eq!(reaped.directory.untracked_bytes, 3);
+    assert!(run.reclaim_plan(0).await.unwrap().candidates.is_empty());
+
+    // A consumption inside its retention window is offered only for later.
+    let later = open("loop-later", 3_600_000).await;
+    later.publish("held", source("h", b"12345")).await.unwrap();
+    later.publish("gone", source("g", b"67")).await.unwrap();
+    later.consume("held", "receiver/2").await.unwrap();
+    let gone = run_dir("loop-later").join(membus_scratchpads::digest(b"gone"));
+    fs::remove_file(gone).unwrap();
+    let plan = later.reclaim_plan(0).await.unwrap();
+    assert_eq!(
+        (plan.reclaimable_now_bytes, plan.reclaimable_later_bytes),
+        (0, 5)
+    );
+    assert!(!plan.candidates[0].eligible_now);
+    let observed = later.footprint(0, 0).await.unwrap();
+    assert_eq!(observed.directory.missing_payloads, 1);
+    assert_eq!(later.reap().await.unwrap(), ReapResult::default());
+}
+
+#[test]
+fn telemetry_cli_reports_watermark_advisory_without_failing() {
+    use std::process::Command;
+
+    let dir = TempDir::new().unwrap();
+    let invoke = |warn: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_scratch"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command
+            .args(["disk-watermark", "--path"])
+            .arg(dir.path())
+            .args(["--warn-free-bytes", warn])
+            .output()
+            .unwrap()
+    };
+    let low = invoke(&u64::MAX.to_string());
+    assert!(low.status.success(), "{low:?}");
+    assert!(String::from_utf8_lossy(&low.stderr).starts_with("advisory: "));
+    let advisory: WatermarkAdvisory = serde_json::from_slice(&low.stdout).unwrap();
+    assert_eq!(advisory.level, WatermarkLevel::Warning);
+    let fine = invoke("0");
+    assert!(fine.status.success() && fine.stderr.is_empty(), "{fine:?}");
+    let advisory: WatermarkAdvisory = serde_json::from_slice(&fine.stdout).unwrap();
+    assert_eq!(advisory.level, WatermarkLevel::Ok);
+    assert_eq!(advisory.warn_below_bytes, 0);
 }

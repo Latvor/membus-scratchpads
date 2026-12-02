@@ -1,6 +1,7 @@
 //! Exact-ID scratch documents. Only explicit owner closure witnesses can end holds.
 //! The v2 resident adapter (`v2_resident`) builds directly on `membus` v2 atomic
 //! transactions, `CF_BLOB` CAS bodies, and `idx_edge` reverse holder-to-document edges.
+pub mod disk_telemetry;
 pub mod run_artifacts;
 pub mod v2_resident;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

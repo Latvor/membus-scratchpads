@@ -1,5 +1,8 @@
 //! Local CLI. Reads only explicitly named input files and an explicit membus v2 endpoint.
 use membus_scratchpads::{
+    disk_telemetry::{
+        self, WatermarkAdvisory, WatermarkLevel, DEFAULT_IDLE_AFTER_MS, DEFAULT_WARN_FREE_BYTES,
+    },
     run_artifacts::{ArtifactRun, RunPolicy},
     v2_resident::{ScratchpadsV2, MAX_BODY_V2},
     *,
@@ -10,7 +13,11 @@ use std::path::PathBuf;
 
 type Options = BTreeMap<String, Vec<String>>;
 
-const HELP: &str = "scratch contract\nscratch get|status DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch held-by --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nExplicit owner-closure witness only: no TTL auto-expiry or automatic deletion of unsealed holds.";
+const HELP: &str = "scratch contract\nscratch get|status DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch held-by --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nExplicit owner-closure witness only: no TTL auto-expiry or automatic deletion of unsealed holds.
+scratch footprint|reclaim-plan --holder-session ID GENERATION | --holder-alias ID GENERATION [--idle-after-ms N] --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256
+scratch disk-watermark --path DIR [--warn-free-bytes N]
+Footprints and reclaim plans only read. Idle-unfinished scratchpads are retained and are never reclaim candidates.
+The watermark warns below 700000000000 available bytes by default and never deletes anything.";
 
 const KNOWN_FLAGS: &[&str] = &[
     "pipe",
@@ -37,6 +44,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "retention-ms",
     "artifact-file",
     "consumption-ref",
+    "idle-after-ms",
+    "warn-free-bytes",
+    "path",
 ];
 
 const ARTIFACT_HELP: &str = "scratch artifact init RUN --disk-budget-bytes N --artifact-limit N --retention-ms N [artifact flags]
@@ -44,6 +54,8 @@ scratch artifact usage|reap RUN [artifact flags]
 scratch artifact put RUN ARTIFACT --artifact-file FILE [artifact flags]
 scratch artifact get RUN ARTIFACT [artifact flags]
 scratch artifact consume RUN ARTIFACT --consumption-ref REF [artifact flags]
+scratch artifact footprint RUN [--idle-after-ms N] [--warn-free-bytes N] [artifact flags]
+scratch artifact reclaim-plan RUN [--warn-free-bytes N] [artifact flags]
 Artifact flags require --scratch-root DIR --caller CLAIM --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256.
 Use a private scratch root and one resident for that root. Put reserves logical payload bytes before copying.
 Get writes verified bytes to stdout. A successful consumer explicitly acknowledges with consume.
@@ -78,6 +90,19 @@ enum Command {
         caller: String,
         operation: ArtifactOperation,
     },
+    Footprint {
+        endpoint: membus::Endpoint,
+        holder: Holder,
+        idle_after_ms: u64,
+    },
+    ReclaimPlan {
+        endpoint: membus::Endpoint,
+        holder: Holder,
+    },
+    DiskWatermark {
+        path: PathBuf,
+        warn_below_bytes: u64,
+    },
 }
 
 enum ArtifactOperation {
@@ -87,6 +112,13 @@ enum ArtifactOperation {
     Get(String),
     Consume(String, String),
     Reap,
+    Footprint {
+        idle_after_ms: u64,
+        warn_below_bytes: u64,
+    },
+    ReclaimPlan {
+        warn_below_bytes: u64,
+    },
 }
 
 fn flag<'a>(m: &'a Options, name: &str) -> std::result::Result<&'a str, String> {
@@ -100,6 +132,13 @@ fn number(m: &Options, name: &str) -> std::result::Result<u64, String> {
     flag(m, name)?
         .parse()
         .map_err(|_| format!("--{name} must be an integer"))
+}
+fn number_or(m: &Options, name: &str, default: u64) -> std::result::Result<u64, String> {
+    if m.contains_key(name) {
+        number(m, name)
+    } else {
+        Ok(default)
+    }
 }
 fn values<'a>(m: &'a Options, name: &str) -> std::result::Result<&'a [String], String> {
     m.get(name)
@@ -194,7 +233,8 @@ fn flag_arity(name: &str) -> Option<usize> {
         "pipe" | "endpoint" | "contract-digest" | "caller" | "op-id" | "expected"
         | "growth-bytes" | "closure-bytes" | "new-keys" | "id" | "text-file"
         | "registration-ref" | "closure-ref" | "scratch-root" | "disk-budget-bytes"
-        | "artifact-limit" | "retention-ms" | "artifact-file" | "consumption-ref" => Some(1),
+        | "artifact-limit" | "retention-ms" | "artifact-file" | "consumption-ref"
+        | "idle-after-ms" | "warn-free-bytes" | "path" => Some(1),
         "holder-session" | "holder-alias" | "session" | "alias" => Some(2),
         "bound-session" => None,
         _ => None,
@@ -461,6 +501,8 @@ fn parse_artifact(
         "put" => (4, &["artifact-file"]),
         "get" => (4, &[]),
         "consume" => (4, &["consumption-ref"]),
+        "footprint" => (3, &["idle-after-ms", "warn-free-bytes"]),
+        "reclaim-plan" => (3, &["warn-free-bytes"]),
         _ => return Err(format!("unknown artifact operation: {verb}")),
     };
     check_positionals(positional, count)?;
@@ -490,6 +532,13 @@ fn parse_artifact(
             positional[3].clone(),
             flag(options, "consumption-ref")?.into(),
         ),
+        "footprint" => ArtifactOperation::Footprint {
+            idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
+            warn_below_bytes: number_or(options, "warn-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+        },
+        "reclaim-plan" => ArtifactOperation::ReclaimPlan {
+            warn_below_bytes: number_or(options, "warn-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+        },
         _ => unreachable!("artifact operation already validated"),
     };
     Ok(Command::Artifact {
@@ -513,6 +562,15 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
         .first()
         .cloned()
         .ok_or_else(|| "missing positional argument".to_string())?;
+    if verb == "disk-watermark" {
+        // A local volume reading needs no resident and no contract.
+        check_positionals(&positional, 1)?;
+        check_allowed_flags(&options, &["path", "warn-free-bytes"])?;
+        return Ok(Command::DiskWatermark {
+            path: flag(&options, "path")?.into(),
+            warn_below_bytes: number_or(&options, "warn-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+        });
+    }
     let selected = flag(&options, "contract-digest")?.to_string();
     if selected != contract_digest() {
         return Err("incompatible contract digest".into());
@@ -543,6 +601,25 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
             check_positionals(&positional, 1)?;
             check_allowed_flags(&options, HELD_BY_FLAGS)?;
             return Ok(Command::HeldBy {
+                endpoint,
+                holder: holder(&options)?,
+            });
+        }
+        "footprint" => {
+            check_positionals(&positional, 1)?;
+            let mut allowed = HELD_BY_FLAGS.to_vec();
+            allowed.push("idle-after-ms");
+            check_allowed_flags(&options, &allowed)?;
+            return Ok(Command::Footprint {
+                endpoint,
+                holder: holder(&options)?,
+                idle_after_ms: number_or(&options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
+            });
+        }
+        "reclaim-plan" => {
+            check_positionals(&positional, 1)?;
+            check_allowed_flags(&options, HELD_BY_FLAGS)?;
+            return Ok(Command::ReclaimPlan {
                 endpoint,
                 holder: holder(&options)?,
             });
@@ -591,8 +668,57 @@ async fn run_artifact(
         ArtifactOperation::Consume(id, reference) => {
             serde_json::to_string(&artifacts.consume(&id, &reference).await?)
         }
+        ArtifactOperation::Footprint {
+            idle_after_ms,
+            warn_below_bytes,
+        } => {
+            let telemetry = artifacts.footprint(idle_after_ms, warn_below_bytes).await?;
+            advise(&telemetry.watermark);
+            serde_json::to_string(&telemetry)
+        }
+        ArtifactOperation::ReclaimPlan { warn_below_bytes } => {
+            let plan = artifacts.reclaim_plan(warn_below_bytes).await?;
+            plan.watermark.iter().for_each(advise);
+            serde_json::to_string(&plan)
+        }
     };
     println!("{}", output.map_err(|_| Error::Corrupt)?);
+    Ok(())
+}
+
+/// Report a low-space advisory on stderr. The command still succeeds and nothing is deleted.
+fn advise(advisory: &WatermarkAdvisory) {
+    if advisory.level == WatermarkLevel::Warning {
+        eprintln!(
+            "advisory: {} has {} bytes available, below the {} byte watermark",
+            advisory.path.display(),
+            advisory.available_bytes,
+            advisory.warn_below_bytes
+        );
+    }
+}
+
+/// Run one read against a default-namespace resident and print its JSON result.
+fn read_resident<T, F>(endpoint: membus::Endpoint, read: F) -> std::result::Result<(), CliError>
+where
+    T: serde::Serialize,
+    F: AsyncFnOnce(&ScratchpadsV2) -> Result<T>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let output = rt.block_on(async move {
+        let client = membus::Client::connect(&endpoint)
+            .await
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        let core = ScratchpadsV2::with_default_namespace(client, Capacity::default());
+        let value = read(&core)
+            .await
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+        serde_json::to_string(&value).map_err(|e| CliError::Runtime(e.to_string()))
+    })?;
+    println!("{output}");
     Ok(())
 }
 
@@ -666,6 +792,28 @@ fn run() -> std::result::Result<(), CliError> {
                     .map_err(|e| CliError::Runtime(e.to_string()))?;
                 serde_json::to_string(&out).map_err(|e| CliError::Runtime(e.to_string()))
             })?;
+            println!("{output}");
+            Ok(())
+        }
+        Command::Footprint {
+            endpoint,
+            holder,
+            idle_after_ms,
+        } => read_resident(endpoint, async |core| {
+            disk_telemetry::session_telemetry(core, &holder, idle_after_ms).await
+        }),
+        Command::ReclaimPlan { endpoint, holder } => read_resident(endpoint, async |core| {
+            disk_telemetry::session_reclaim_plan(core, &holder).await
+        }),
+        Command::DiskWatermark {
+            path,
+            warn_below_bytes,
+        } => {
+            let advisory = disk_telemetry::watermark(&path, warn_below_bytes)
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+            advise(&advisory);
+            let output =
+                serde_json::to_string(&advisory).map_err(|e| CliError::Runtime(e.to_string()))?;
             println!("{output}");
             Ok(())
         }

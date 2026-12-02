@@ -13,6 +13,17 @@ An idle or unknown holder MUST remain retained until an explicit owner-closure
 witness is recorded and reconciled. Cold archival via `membus::TieringManager` may
 ONLY ever apply to explicitly sealed closure artifacts, never unsealed holds.
 
+## Disk Telemetry and Reclaim Plans
+
+`disk_telemetry` and `scratch footprint|reclaim-plan|disk-watermark` (plus
+`scratch artifact footprint|reclaim-plan`) only read. They report exact bytes per
+session holder and per artifact run, labelled active, idle-unfinished or
+owner-completed. Idle-unfinished scratchpads stay retained and are never reclaim
+candidates. A reclaim plan is a dry run that lists only scratchpads with an explicit
+owner closure witness or consumption receipt; the explicit reconcile or reap does
+any release. The watermark advises when available space drops below 700 GB
+(700,000,000,000 bytes, adjustable with `--warn-free-bytes`) and deletes nothing.
+
 ## Architecture
 
 ### `v2_resident::ScratchpadsV2` (`membus.scratchpads/2`)

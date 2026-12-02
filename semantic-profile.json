@@ -9,7 +9,10 @@
     "reconcile",
     "alias",
     "cas_blob",
-    "membus"
+    "membus",
+    "retention",
+    "footprint",
+    "watermark"
   ],
   "cohesive_data_globs": [],
   "flat_dispatcher_globs": [],
@@ -28,7 +31,7 @@
     },
     {
       "name": "resident",
-      "globs": ["src/v2_resident.rs", "src/run_artifacts.rs"]
+      "globs": ["src/v2_resident.rs", "src/run_artifacts.rs", "src/disk_telemetry.rs"]
     },
     {
       "name": "verification",

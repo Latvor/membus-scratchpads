@@ -28,20 +28,82 @@ any release. The watermark advises when available space drops below 700 GB
 
 `scratch_gc::ScratchGc` and `scratch artifact gc` collect every run the caller owns
 in one scratch root. Exactly one explicit mode is required: `--dry-run` reports the
-selection and changes nothing; `--execute --op-id ID` removes it. The only candidates
-are payloads whose explicit consumption receipt has passed its retention deadline.
-Unconsumed payloads (active or idle), in-flight write reservations, consumed payloads
-inside their retention window, other owners' runs, untracked files, run locks and
-directories are never removed, and the receipt counts each of them.
+selection and changes no file and no record; `--execute --op-id ID` removes it.
 
-Selection is deterministic. Candidates are ordered by eligibility time, run hash and
-artifact ID, and the shortest prefix whose measured file bytes cover the deficit to
-`--target-free-bytes` (default 700,000,000,000) is selected. Nothing is selected when the
-volume already meets the target. Execution re-checks each payload under its run lock,
-removes it through the fenced reap path and stops at the first error. The reclamation
-receipt (files removed, exact bytes reclaimed, budget released, skipped counts per
-class, pre- and post-collection free space) is stored in Membus under
-`scratch-gc/v1/`. A replay of the same operation ID returns the stored receipt.
+```text
+scratch artifact lease RUN --session ID GENERATION [artifact flags]
+scratch artifact gc --dry-run [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
+scratch artifact gc --execute --op-id ID [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
+```
+
+### Run leases
+
+`ArtifactRun::lease` (`scratch artifact lease`) binds a run to an open session holder
+that the run's owner registered. The lease commits under the run lock with a version
+guard on the holder's open edition, so a concurrent closure refuses it. Only the
+session's explicit owner-closure witness ends its protection; idleness, process exit or
+an absent holder never do. A run may hold several leases.
+
+### Candidates
+
+A payload is a candidate in exactly one of two categories:
+
+- **consumed-expired**: an explicit consumption receipt has passed its retention
+  deadline, or an earlier reap already fenced its removal.
+- **orphaned**: every session that leases the run carries an explicit closure witness,
+  no live record in the run was written after the last closure, and the run's retention
+  has passed since that closure. Its record becomes an orphan tombstone, written with
+  the budget release before the unlink, which keeps the ID, refuses a new publish or
+  read, and keeps any consumer's receipt replayable.
+
+Each run has one standing: `unleased` (only consumed-expired candidates), `live_session`
+(no candidates at all), `closed_pending` (closed sessions, but written after closure or
+still inside retention: only consumed-expired candidates) or `orphaned`.
+
+### Live-session protection
+
+A run leased by any open session, active or idle, or by a session whose holder cannot
+be read, is never touched. None of its payloads is a candidate, whatever its state,
+including expired consumptions. The guarantee rests on four facts, each checked by
+the integration tests in `tests/reclamation.rs`:
+
+1. Collection unlinks a payload only through `ArtifactRun::reclaim`, which takes the run
+   lock and re-reads every lease and every leased session's closure first. If any leased
+   session is open or unknown, it returns without reading or writing the payload.
+2. Leases are written under the same run lock, so a lease committed after selection is
+   seen by that re-check (`a_lease_taken_after_selection_stops_every_removal_in_that_run`).
+3. A session's closure witness is terminal and is only ever set by the owner's explicit
+   close. No interval, absence or generation change sets it, so an idle session reads as
+   open in every re-check (`active_and_idle_sessions_are_never_touched`).
+4. Held scratchpad documents and their bodies are outside the collector's reach: it
+   unlinks only run payload files.
+
+Randomized scenarios compare every removal with an independent oracle and check that
+every other file stays byte-identical. Dry runs are compared against a full namespace
+snapshot to show they write nothing
+(`randomized_scenarios_never_touch_runs_leased_by_live_sessions`). Unleased and closed
+runs keep unconsumed payloads (active or idle), in-flight write reservations and
+consumed payloads inside their retention window. Other owners' runs, untracked files,
+run locks and directories are never removed. The receipt counts each of them.
+
+### Selection, volume guard and report
+
+Candidates are ordered by eligibility time, run hash and artifact ID. The shortest
+prefix whose measured file bytes cover the deficit to `--target-free-bytes` (default
+700,000,000,000) is selected. Nothing is selected when the volume already meets the
+target. `--require-volume PATH` refuses before any read or removal unless the scratch
+root is on the same volume (drive or share on Windows, device elsewhere) as `PATH`.
+Execution re-checks each payload under its run lock, removes it and stops at the first
+error.
+
+The JSON report has a fixed field order. It gives run counts by standing, the owner's
+sessions (`active`, `idle`, `closed`, `unknown`) and `protected_live_sessions`. It gives
+`reclaimable` and `selected` totals per category in exact bytes and exact decimal GB
+strings, files removed, bytes reclaimed, budget released, skipped counts per class
+(including `live_session`) and pre- and post-collection free space. It reports the free-
+space change both as projected from the reclaimed bytes and as measured on the volume.
+Execution receipts are stored in Membus under `scratch-gc/v1/`. A replay of the same
+operation ID returns the stored receipt.
 
 ## Architecture
 

@@ -3,6 +3,11 @@
 //! Give the store a private local directory and use one Membus authority for that directory.
 //! Publish through this API so admission precedes any file write. Run a reap on a regular
 //! cadence for each managed run. Reaping unlinks eligible payloads in place.
+//!
+//! A run may be leased to one or more session holders of the same owner. A lease binds the
+//! run to the session until that session records an explicit closure witness; idleness,
+//! process exit or an absent holder never end it. Garbage collection never touches a run
+//! that any open (active or idle) or unknown session leases.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -20,34 +25,81 @@ use crate::disk_telemetry::{
     watermark, ClassTotals, Footprint, ReclaimCandidate, ReclaimPlan, RetentionClass,
     WatermarkAdvisory,
 };
-use crate::{digest, identifier, json, Error, Result};
+use crate::v2_resident::ScratchpadsV2;
+use crate::{digest, identifier, json, Capacity, Error, Holder, Result, Token};
 
 const LOCK_FILE: &str = ".lock";
 /// Key prefix of every run record in a namespace. The suffix is the run hash.
 pub(crate) const RUN_PREFIX: &str = "artifact-run/v1/";
+/// Key prefix of run leases. The suffix is the run hash, then the session token digest.
+const LEASE_PREFIX: &str = "run-lease/v1/";
 
-/// A payload whose consumption receipt has expired, observed under its run lock.
+/// Why a payload may be reclaimed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReclaimCategory {
+    /// A consumer explicitly acknowledged the payload and its retention deadline has passed.
+    #[default]
+    ConsumedExpired,
+    /// Every session that leases the run carries an explicit closure witness, nothing was
+    /// written after the last closure, and the run's retention has passed since it.
+    Orphaned,
+}
+
+/// How garbage collection treats a whole run, decided from its leases under the run lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStanding {
+    /// No session leases the run. Only expired consumptions are candidates.
+    Unleased,
+    /// An open (active or idle) or unknown session leases the run. Nothing is a candidate.
+    LiveSession,
+    /// Every leased session is closed, but the run was written after the last closure or its
+    /// retention has not yet passed. Only expired consumptions are candidates.
+    ClosedPending,
+    /// Every leased session is closed and the run qualifies as an orphan.
+    Orphaned,
+}
+
+/// A run's binding to one session holder. It ends only by that session's explicit closure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunLease {
+    pub session: Token,
+    pub leased_at_ms: u64,
+}
+
+/// A reclaimable payload observed under its run lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExpiredPayload {
+pub(crate) struct ReclaimablePayload {
     pub id: String,
-    /// Logical bytes charged to the run budget.
+    pub category: ReclaimCategory,
+    /// Logical bytes charged to the run budget. Zero for a residue whose budget is released.
     pub logical_bytes: u64,
-    pub reference: String,
+    /// The explicit receipt or closure digest that makes the payload eligible.
+    pub evidence: String,
     pub eligible_at_ms: u64,
     /// Exact length of the regular payload file, or `None` when it is already absent.
     pub file_bytes: Option<u64>,
 }
 
 /// Read-only classification of one run for garbage collection.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RunSurvey {
-    pub expired: Vec<ExpiredPayload>,
+    pub standing: RunStanding,
+    /// Sessions that lease the run, in key order.
+    pub leases: Vec<Token>,
+    /// Latest write of any record that is not a tombstone.
+    pub last_write_ms: Option<u64>,
+    pub candidates: Vec<ReclaimablePayload>,
     /// In-flight write reservations and unconsumed payloads written within the idle interval.
     pub active: ClassTotals,
     /// Unconsumed payloads with no write within the idle interval. Always retained.
     pub idle_unfinished: ClassTotals,
     /// Consumed payloads still inside their retention window.
     pub unexpired: ClassTotals,
+    /// Every payload of a run leased by a live session, whatever its state.
+    pub live_session: ClassTotals,
 }
 
 /// Result of one lock-held reclamation attempt.
@@ -55,8 +107,19 @@ pub(crate) struct RunSurvey {
 pub(crate) enum Reclaimed {
     /// The payload was fenced, unlinked and tombstoned. `None` when no file remained.
     Removed { file_bytes: Option<u64> },
-    /// The record no longer carries the surveyed expired receipt, so nothing was touched.
+    /// The run or record no longer carries the surveyed evidence, so nothing was touched.
     Changed,
+}
+
+/// Lease-derived state of a run, read under its lock.
+enum Leases {
+    None,
+    Live,
+    /// Latest closure write time and a digest of every (session, closure witness) pair.
+    Closed {
+        closed_at_ms: u64,
+        evidence: String,
+    },
 }
 
 /// Regular files observed in the run directory, compared with the run's artifact records.
@@ -103,8 +166,15 @@ impl ArtifactRecord {
             ArtifactState::Consumed(..) | ArtifactState::Removing(Some(_)) => {
                 Some(RetentionClass::OwnerCompleted)
             }
-            ArtifactState::Removed(_) => None,
+            ArtifactState::Removed(_) | ArtifactState::Orphaned(_) => None,
         }
+    }
+
+    fn tombstone(&self) -> bool {
+        matches!(
+            self.state,
+            ArtifactState::Removed(_) | ArtifactState::Orphaned(_)
+        )
     }
 
     fn consumption(&self) -> Option<&Consumption> {
@@ -190,6 +260,18 @@ enum ArtifactState {
     Consumed(String, Consumption),
     Removing(Option<Consumption>),
     Removed(Consumption),
+    /// Reclaimed from an orphaned run. Written, with the budget release, before the unlink.
+    Orphaned(OrphanReceipt),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrphanReceipt {
+    /// Digest of every leased session and its explicit closure witness.
+    evidence: String,
+    reclaimed_at_ms: u64,
+    /// The consumption receipt the payload carried, kept so a consumer's replay still matches.
+    consumption: Option<Consumption>,
 }
 
 /// One run in a private, locally mounted artifact root. The root must already exist.
@@ -202,6 +284,7 @@ pub struct ArtifactRun {
     namespace: String,
     run_key: Vec<u8>,
     artifact_prefix: String,
+    lease_prefix: String,
     directory: PathBuf,
     root_binding: String,
     owner: String,
@@ -243,6 +326,7 @@ impl ArtifactRun {
             namespace: namespace.into(),
             run_key: format!("{RUN_PREFIX}{run_hash}").into_bytes(),
             artifact_prefix: format!("run-artifact/v1/{run_hash}/"),
+            lease_prefix: format!("{LEASE_PREFIX}{run_hash}/"),
             directory: root.join(run_hash),
             root_binding,
             owner: owner.into(),
@@ -428,6 +512,12 @@ impl ArtifactRun {
                     Err(Error::OperationMismatch)
                 };
             }
+            ArtifactState::Orphaned(orphan) => {
+                return match orphan.consumption {
+                    Some(receipt) if receipt.reference == reference => Ok(receipt),
+                    _ => Err(Error::DocumentGone),
+                };
+            }
             _ => return Err(Error::ReconciliationRequired),
         };
         let consumed_at_ms = now_ms()?;
@@ -473,8 +563,9 @@ impl ArtifactRun {
                         Some(receipt.clone())
                     }
                     ArtifactState::Removing(Some(receipt)) => Some(receipt.clone()),
-                    ArtifactState::Removed(_) => {
-                        // Retry the unlink if filesystem recovery restored the directory entry.
+                    ArtifactState::Removed(_) | ArtifactState::Orphaned(_) => {
+                        // Retry the unlink if filesystem recovery restored the directory entry,
+                        // or if an orphan reclamation stopped between its record and unlink.
                         unlink(&self.payload(&record.id))?;
                         continue;
                     }
@@ -518,7 +609,7 @@ impl ArtifactRun {
                 Some(class) => footprint.add(class, record.bytes)?,
                 None => tombstones += 1,
             }
-            if !matches!(record.state, ArtifactState::Removed(_)) {
+            if !record.tombstone() {
                 expected.insert(digest(record.id.as_bytes()), record.payload_expected());
             }
         }
@@ -591,79 +682,298 @@ impl ArtifactRun {
         Ok(artifacts)
     }
 
-    /// Classify every artifact of the run under its lock and measure each expired payload
-    /// file. Writes no record and unlinks nothing. A non-regular payload entry fails closed.
+    /// Bind the run to an open session holder that the run's owner registered. The holder's
+    /// open edition guards the commit, so a concurrent closure refuses the lease, and the run
+    /// lock orders the lease against every reclamation. An exact retry returns the stored
+    /// lease. Only the session's explicit closure witness ends it.
+    pub async fn lease(&self, session: &Token) -> Result<RunLease> {
+        let key = self.lease_key(session)?;
+        let holder_key = session.key("holder")?.into_bytes();
+        let _lock = self.lock(false).await?;
+        self.run().await?;
+        if let Some((_, lease)) = self.load::<RunLease>(&key).await? {
+            return if lease.session == *session {
+                Ok(lease)
+            } else {
+                Err(Error::Corrupt)
+            };
+        }
+        let holder = self.sessions().holder(session).await?;
+        if holder.record.value.owner_claim != self.owner {
+            return Err(Error::Unauthorized);
+        }
+        if holder.record.value.closure_ref.is_some() {
+            return Err(Error::HolderClosed);
+        }
+        let lease = RunLease {
+            session: session.clone(),
+            leased_at_ms: now_ms()?,
+        };
+        let guard = |key: Vec<u8>, expected| VersionGuard {
+            namespace: self.namespace.clone(),
+            key,
+            expected,
+        };
+        let guards = vec![
+            guard(holder_key, ExpectedVersion::Version(holder.version)),
+            guard(key.clone(), ExpectedVersion::Absent),
+        ];
+        let write = WriteMutation {
+            namespace: self.namespace.clone(),
+            key,
+            op: MutationOp::Put {
+                value: json(&lease)?,
+            },
+        };
+        self.client
+            .commit_tx(guards, vec![write], Ack::Flush)
+            .await
+            .map_err(map_membus_err)?;
+        Ok(lease)
+    }
+
+    /// Every lease of the run, in key order. Reads only.
+    pub async fn leases(&self) -> Result<Vec<RunLease>> {
+        let prefix = self.lease_prefix.as_bytes();
+        let rows = scan_all(&self.client, &self.namespace, prefix).await?;
+        rows.iter()
+            .map(|row| {
+                let (_, lease): (_, RunLease) = decode(row)?;
+                if row.key != self.lease_key(&lease.session)? {
+                    return Err(Error::Corrupt);
+                }
+                Ok(lease)
+            })
+            .collect()
+    }
+
+    /// Read each leased session's closure. An open or unknown session keeps the run live.
+    async fn lease_state(&self, leases: &[RunLease]) -> Result<Leases> {
+        if leases.is_empty() {
+            return Ok(Leases::None);
+        }
+        let sessions = self.sessions();
+        let mut closed_at_ms = 0u64;
+        let mut witnesses = Vec::with_capacity(leases.len());
+        for lease in leases {
+            let holder = Holder::Session(lease.session.clone());
+            match sessions.holder_closure_stat(&holder).await {
+                Ok((Some(witness), stat)) => {
+                    closed_at_ms = closed_at_ms.max(stat.written_at_ms);
+                    witnesses.push((&lease.session, witness));
+                }
+                Ok((None, _)) | Err(Error::UnknownHolder) => return Ok(Leases::Live),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Leases::Closed {
+            closed_at_ms,
+            evidence: format!("sessions-closed-sha256:{}", digest(&json(&witnesses)?)),
+        })
+    }
+
+    /// Classify the run and every artifact under the run lock, and measure each candidate
+    /// payload file. Writes no record and unlinks nothing. A run leased by a live session
+    /// yields no candidate. A non-regular payload entry fails closed.
     pub(crate) async fn survey(&self, idle_after_ms: u64, now: u64) -> Result<RunSurvey> {
         let lock = self.lock(false).await?;
-        self.run().await?;
-        let mut survey = RunSurvey::default();
-        for item in self.scan().await? {
+        let (_, run) = self.run().await?;
+        let leases = self.leases().await?;
+        let state = self.lease_state(&leases).await?;
+        let artifacts = self.scan().await?;
+        let last_write_ms = last_write(&artifacts);
+        let orphan = orphan(&state, run.usage.policy.retention_ms, last_write_ms, now);
+        let standing = match (&state, &orphan) {
+            (Leases::None, _) => RunStanding::Unleased,
+            (Leases::Live, _) => RunStanding::LiveSession,
+            (Leases::Closed { .. }, None) => RunStanding::ClosedPending,
+            (Leases::Closed { .. }, Some(_)) => RunStanding::Orphaned,
+        };
+        let mut survey = RunSurvey {
+            standing,
+            leases: leases.into_iter().map(|lease| lease.session).collect(),
+            last_write_ms,
+            candidates: Vec::new(),
+            active: ClassTotals::default(),
+            idle_unfinished: ClassTotals::default(),
+            unexpired: ClassTotals::default(),
+            live_session: ClassTotals::default(),
+        };
+        for item in artifacts {
             let record = item.record;
-            let receipt = match &record.state {
+            if standing == RunStanding::LiveSession {
+                if !record.tombstone() {
+                    survey.live_session.add(record.bytes)?;
+                }
+                continue;
+            }
+            let (category, logical_bytes, evidence, eligible_at_ms) = match &record.state {
+                // A removal already fenced by an earlier reap only awaits its unlink.
+                ArtifactState::Removing(Some(receipt)) => (
+                    ReclaimCategory::ConsumedExpired,
+                    record.bytes,
+                    consumption_evidence(receipt),
+                    receipt.expires_at_ms,
+                ),
+                ArtifactState::Consumed(_, receipt) if expired(receipt, now) => (
+                    ReclaimCategory::ConsumedExpired,
+                    record.bytes,
+                    consumption_evidence(receipt),
+                    receipt.expires_at_ms,
+                ),
                 ArtifactState::Writing | ArtifactState::Removing(None) => {
                     survey.active.add(record.bytes)?;
                     continue;
                 }
-                ArtifactState::Ready(_) => {
-                    let totals =
-                        match RetentionClass::unfinished(item.written_at_ms, now, idle_after_ms) {
-                            RetentionClass::Active => &mut survey.active,
-                            RetentionClass::IdleUnfinished => &mut survey.idle_unfinished,
-                            RetentionClass::OwnerCompleted => return Err(Error::Corrupt),
-                        };
-                    totals.add(record.bytes)?;
-                    continue;
-                }
-                ArtifactState::Consumed(_, receipt) if !expired(receipt, now) => {
-                    survey.unexpired.add(record.bytes)?;
-                    continue;
-                }
-                // A removal already fenced by an earlier reap only awaits its unlink.
-                ArtifactState::Consumed(_, receipt) | ArtifactState::Removing(Some(receipt)) => {
-                    receipt
-                }
                 ArtifactState::Removed(_) => continue,
+                // An orphan reclamation that stopped after its record only awaits its unlink.
+                ArtifactState::Orphaned(receipt) => (
+                    ReclaimCategory::Orphaned,
+                    0,
+                    orphan_evidence(&receipt.evidence),
+                    receipt.reclaimed_at_ms,
+                ),
+                ArtifactState::Ready(_) | ArtifactState::Consumed(..) => match &orphan {
+                    Some((evidence, eligible_at_ms)) => (
+                        ReclaimCategory::Orphaned,
+                        record.bytes,
+                        orphan_evidence(evidence),
+                        *eligible_at_ms,
+                    ),
+                    None => {
+                        let totals = match &record.state {
+                            ArtifactState::Consumed(..) => &mut survey.unexpired,
+                            _ => match RetentionClass::unfinished(
+                                item.written_at_ms,
+                                now,
+                                idle_after_ms,
+                            ) {
+                                RetentionClass::Active => &mut survey.active,
+                                RetentionClass::IdleUnfinished => &mut survey.idle_unfinished,
+                                RetentionClass::OwnerCompleted => return Err(Error::Corrupt),
+                            },
+                        };
+                        totals.add(record.bytes)?;
+                        continue;
+                    }
+                },
             };
-            survey.expired.push(ExpiredPayload {
-                logical_bytes: record.bytes,
-                reference: receipt.reference.clone(),
-                eligible_at_ms: receipt.expires_at_ms,
-                file_bytes: None,
+            survey.candidates.push(ReclaimablePayload {
                 id: record.id,
+                category,
+                logical_bytes,
+                evidence,
+                eligible_at_ms,
+                file_bytes: None,
             });
         }
         let directory = self.directory.clone();
-        let (_lock, survey) = blocking(lock, move || {
-            for payload in &mut survey.expired {
+        let (_lock, mut survey) = blocking(lock, move || {
+            for payload in &mut survey.candidates {
                 payload.file_bytes = payload_len(&directory.join(digest(payload.id.as_bytes())))?;
             }
             Ok(survey)
         })
         .await?;
+        // A finished orphan tombstone with no file left has nothing to reclaim.
+        survey
+            .candidates
+            .retain(|c| c.logical_bytes != 0 || c.file_bytes.is_some());
         Ok(survey)
     }
 
-    /// Remove one surveyed payload only if, under the run lock, its record still carries the
-    /// same expired consumption receipt and logical size. Anything else is left untouched.
-    pub(crate) async fn reclaim_expired(&self, payload: &ExpiredPayload) -> Result<Reclaimed> {
+    /// Remove one surveyed payload only if, under the run lock, no live session leases the
+    /// run and the record still carries the surveyed evidence and logical size. Anything else
+    /// is left untouched. Leases are taken under the same lock, so the check cannot race one.
+    pub(crate) async fn reclaim(&self, payload: &ReclaimablePayload) -> Result<Reclaimed> {
         let _lock = self.lock(false).await?;
         let (run_version, mut run) = self.run().await?;
+        let state = self.lease_state(&self.leases().await?).await?;
+        if matches!(state, Leases::Live) {
+            return Ok(Reclaimed::Changed);
+        }
         let Some((version, record)) = self.load_artifact(&payload.id).await? else {
             return Ok(Reclaimed::Changed);
         };
         let now = now_ms()?;
-        let receipt = match &record.state {
-            ArtifactState::Consumed(_, receipt) if expired(receipt, now) => receipt.clone(),
-            ArtifactState::Removing(Some(receipt)) => receipt.clone(),
-            _ => return Ok(Reclaimed::Changed),
+        if payload.category == ReclaimCategory::ConsumedExpired {
+            let receipt = match &record.state {
+                ArtifactState::Consumed(_, receipt) if expired(receipt, now) => receipt.clone(),
+                ArtifactState::Removing(Some(receipt)) => receipt.clone(),
+                _ => return Ok(Reclaimed::Changed),
+            };
+            if consumption_evidence(&receipt) != payload.evidence
+                || record.bytes != payload.logical_bytes
+            {
+                return Ok(Reclaimed::Changed);
+            }
+            let (_, file_bytes) = self
+                .remove(&mut run, run_version, version, record, Some(receipt))
+                .await?;
+            return Ok(Reclaimed::Removed { file_bytes });
+        }
+        if let ArtifactState::Orphaned(receipt) = &record.state {
+            // The tombstone and budget release are durable; only the unlink remains.
+            if payload.logical_bytes != 0 || orphan_evidence(&receipt.evidence) != payload.evidence
+            {
+                return Ok(Reclaimed::Changed);
+            }
+            let file_bytes = unlink(&self.payload(&record.id))?;
+            return Ok(Reclaimed::Removed { file_bytes });
+        }
+        let artifacts = self.scan().await?;
+        let retention_ms = run.usage.policy.retention_ms;
+        let Some((evidence, _)) = orphan(&state, retention_ms, last_write(&artifacts), now) else {
+            return Ok(Reclaimed::Changed);
         };
-        if receipt.reference != payload.reference || record.bytes != payload.logical_bytes {
+        if orphan_evidence(&evidence) != payload.evidence || record.bytes != payload.logical_bytes {
             return Ok(Reclaimed::Changed);
         }
-        let (_, file_bytes) = self
-            .remove(&mut run, run_version, version, record, Some(receipt))
-            .await?;
+        let consumption = match record.state {
+            ArtifactState::Ready(_) => None,
+            ArtifactState::Consumed(_, receipt) => Some(receipt),
+            _ => return Ok(Reclaimed::Changed),
+        };
+        run.usage.charged_bytes = run
+            .usage
+            .charged_bytes
+            .checked_sub(record.bytes)
+            .ok_or(Error::Corrupt)?;
+        let tombstone = ArtifactRecord {
+            state: ArtifactState::Orphaned(OrphanReceipt {
+                evidence,
+                reclaimed_at_ms: now,
+                consumption,
+            }),
+            ..record
+        };
+        let key = self.artifact_key(&tombstone.id)?;
+        // Record the decision before the unlink; a stop in between leaves only a residue.
+        self.update_pair(
+            run_version,
+            &run,
+            &key,
+            ExpectedVersion::Version(version),
+            Some(&tombstone),
+        )
+        .await?;
+        let file_bytes = unlink(&self.payload(&tombstone.id))?;
         Ok(Reclaimed::Removed { file_bytes })
+    }
+
+    fn lease_key(&self, session: &Token) -> Result<Vec<u8>> {
+        session.validate()?;
+        Ok(format!("{}{}", self.lease_prefix, digest(&json(session)?)).into_bytes())
+    }
+
+    /// Read-only view of the session holders in this namespace.
+    fn sessions(&self) -> ScratchpadsV2 {
+        // The default capacity refuses every write.
+        ScratchpadsV2::new(
+            self.client.clone(),
+            self.namespace.clone(),
+            Capacity::default(),
+        )
     }
 
     async fn remove(
@@ -934,6 +1244,46 @@ fn expired(receipt: &Consumption, cutoff: u64) -> bool {
     cutoff >= receipt.expires_at_ms
 }
 
+/// Latest write of any record that is not a tombstone.
+fn last_write(artifacts: &[ScannedArtifact]) -> Option<u64> {
+    artifacts
+        .iter()
+        .filter(|item| !item.record.tombstone())
+        .map(|item| item.written_at_ms)
+        .max()
+}
+
+/// Closure evidence and eligibility time when the run is an orphan now: every leased session
+/// is closed, no live record was written after the last closure, and the run's retention has
+/// passed since that closure.
+fn orphan(
+    leases: &Leases,
+    retention_ms: u64,
+    last_write_ms: Option<u64>,
+    now: u64,
+) -> Option<(String, u64)> {
+    let Leases::Closed {
+        closed_at_ms,
+        evidence,
+    } = leases
+    else {
+        return None;
+    };
+    if last_write_ms.is_some_and(|written| written > *closed_at_ms) {
+        return None;
+    }
+    let eligible_at_ms = closed_at_ms.checked_add(retention_ms)?;
+    (now >= eligible_at_ms).then(|| (evidence.clone(), eligible_at_ms))
+}
+
+fn consumption_evidence(receipt: &Consumption) -> String {
+    format!("consumption:{}", receipt.reference)
+}
+
+fn orphan_evidence(evidence: &str) -> String {
+    format!("orphan:{evidence}")
+}
+
 fn expiration(consumed_at: u64, retention: u64) -> Result<u64> {
     consumed_at
         .checked_add(retention)
@@ -1068,4 +1418,46 @@ fn transfer(source: &mut File, mut output: impl Write, mut remaining: u64) -> Re
         return Err(Error::Corrupt);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closed(at: u64) -> Leases {
+        Leases::Closed {
+            closed_at_ms: at,
+            evidence: "e".into(),
+        }
+    }
+
+    #[test]
+    fn only_runs_whose_every_lease_is_closed_can_be_orphans() {
+        assert_eq!(orphan(&Leases::None, 0, None, u64::MAX), None);
+        assert_eq!(orphan(&Leases::Live, 0, None, u64::MAX), None);
+        assert_eq!(
+            orphan(&closed(10), 0, None, 10),
+            Some(("e".to_string(), 10))
+        );
+    }
+
+    #[test]
+    fn orphans_wait_for_retention_after_the_last_closure() {
+        assert_eq!(orphan(&closed(10), 5, Some(3), 14), None);
+        assert_eq!(
+            orphan(&closed(10), 5, Some(3), 15),
+            Some(("e".to_string(), 15))
+        );
+        // A deadline past the clock's range never arrives.
+        assert_eq!(orphan(&closed(10), u64::MAX, None, u64::MAX), None);
+    }
+
+    #[test]
+    fn a_write_after_the_last_closure_keeps_the_run() {
+        assert_eq!(orphan(&closed(10), 0, Some(11), u64::MAX), None);
+        assert_eq!(
+            orphan(&closed(10), 0, Some(10), u64::MAX),
+            Some(("e".to_string(), 10))
+        );
+    }
 }

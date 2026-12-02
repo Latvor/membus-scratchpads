@@ -13,7 +13,9 @@
     "retention",
     "footprint",
     "watermark",
-    "reclamation"
+    "reclamation",
+    "lease",
+    "orphan"
   ],
   "cohesive_data_globs": [],
   "flat_dispatcher_globs": [],

@@ -23,7 +23,8 @@
 
 use membus::{
     Ack, Client, ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations, IndexedMutation,
-    MembusError, MutationOp, NeighborPage, NeighborQueryOptions, VersionGuard, WriteMutation,
+    MembusError, MutationOp, NeighborPage, NeighborQueryOptions, ScanOptions, StoredRecord,
+    VersionGuard, WriteMutation,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -288,6 +289,33 @@ fn map_membus_err(err: MembusError) -> Error {
     }
 }
 
+/// Decode one stored v2 record of `kind` with the exact size and write time of its edition.
+fn decode_stored<T: DeserializeOwned>(
+    stored: &StoredRecord,
+    kind: &str,
+) -> Result<(Snapshot<T>, StoredStat)> {
+    if stored.value.len() > MAX_RECORD {
+        return Err(Error::Corrupt);
+    }
+    let record: Record<T> = serde_json::from_slice(&stored.value).map_err(|_| Error::Corrupt)?;
+    if record.protocol != PROTOCOL_V2
+        || record.record_kind != kind
+        || record.revision == 0
+        || stored.meta.version == 0
+    {
+        return Err(Error::Incompatible);
+    }
+    let stat = StoredStat {
+        stored_bytes: stored.value.len() as u64,
+        written_at_ms: stored.meta.ts_ms,
+    };
+    let snapshot = Snapshot {
+        version: stored.meta.version,
+        record,
+    };
+    Ok((snapshot, stat))
+}
+
 fn parse_sha256_hex(hex: &str) -> Result<[u8; 32]> {
     if hex.len() != 64 {
         return Err(Error::Corrupt);
@@ -442,27 +470,36 @@ impl ScratchpadsV2 {
         else {
             return Ok(None);
         };
-        if stored.value.len() > MAX_RECORD {
-            return Err(Error::Corrupt);
+        decode_stored(&stored, kind).map(Some)
+    }
+
+    /// Every registered session holder in the namespace, open or closed, with the stored stat
+    /// of its current edition, in key order. Reads only.
+    pub async fn session_holders(&self) -> Result<Vec<(SessionHolder, StoredStat)>> {
+        let mut holders = Vec::new();
+        let mut options = ScanOptions::default();
+        loop {
+            let page = self
+                .client
+                .scan_prefix(&self.namespace, b"holder/", options.clone(), None)
+                .await
+                .map_err(map_membus_err)?;
+            for row in &page.records {
+                let (snapshot, stat): (Snapshot<SessionHolder>, _) = decode_stored(row, "holder")?;
+                let holder = snapshot.record.value;
+                if row.key != holder.token.key("holder")?.into_bytes() {
+                    return Err(Error::Corrupt);
+                }
+                holders.push((holder, stat));
+            }
+            match page.next_cursor {
+                Some(cursor) if options.after_key.as_ref().is_none_or(|old| cursor > *old) => {
+                    options.after_key = Some(cursor)
+                }
+                None if !page.truncated => return Ok(holders),
+                _ => return Err(Error::Corrupt),
+            }
         }
-        let record: Record<T> =
-            serde_json::from_slice(&stored.value).map_err(|_| Error::Corrupt)?;
-        if record.protocol != PROTOCOL_V2
-            || record.record_kind != kind
-            || record.revision == 0
-            || stored.meta.version == 0
-        {
-            return Err(Error::Incompatible);
-        }
-        let stat = StoredStat {
-            stored_bytes: stored.value.len() as u64,
-            written_at_ms: stored.meta.ts_ms,
-        };
-        let snapshot = Snapshot {
-            version: stored.meta.version,
-            record,
-        };
-        Ok(Some((snapshot, stat)))
     }
 
     /// Read document metadata (`DocumentV2`) without hydrating the binary body from `CF_BLOB`.

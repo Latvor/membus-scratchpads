@@ -51,6 +51,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "dry-run",
     "execute",
     "target-free-bytes",
+    "require-volume",
 ];
 
 const ARTIFACT_HELP: &str = "scratch artifact init RUN --disk-budget-bytes N --artifact-limit N --retention-ms N [artifact flags]
@@ -60,15 +61,20 @@ scratch artifact get RUN ARTIFACT [artifact flags]
 scratch artifact consume RUN ARTIFACT --consumption-ref REF [artifact flags]
 scratch artifact footprint RUN [--idle-after-ms N] [--warn-free-bytes N] [artifact flags]
 scratch artifact reclaim-plan RUN [--warn-free-bytes N] [artifact flags]
-scratch artifact gc --dry-run | --execute --op-id ID [--target-free-bytes N] [--idle-after-ms N] [artifact flags]
+scratch artifact lease RUN --session ID GENERATION [artifact flags]
+scratch artifact gc --dry-run | --execute --op-id ID [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
 Artifact flags require --scratch-root DIR --caller CLAIM --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256.
 Use a private scratch root and one resident for that root. Put reserves logical payload bytes before copying.
 Get writes verified bytes to stdout. A successful consumer explicitly acknowledges with consume.
 Schedule reap for each run to unlink expired files and recover interrupted writes.
+Lease binds a run to an open session the caller registered; only that session's explicit closure ends it.
 GC covers every run the caller owns in the scratch root and requires exactly one of --dry-run or --execute.
-It removes only consumed payloads past their retention deadline, oldest first, until the volume
-reaches --target-free-bytes (default 700000000000). Unconsumed, in-flight, unexpired and foreign
-payloads are never removed. --execute stores its reclamation receipt in Membus under --op-id.";
+It removes, oldest first, until the volume reaches --target-free-bytes (default 700000000000), only
+consumed payloads past their retention deadline and payloads of orphaned runs, whose every leased
+session is explicitly closed with no write since and whose retention has passed since that closure.
+A run leased by any open session, active or idle, is never touched. Unconsumed payloads of other
+runs, in-flight, unexpired and foreign payloads are never removed. --require-volume refuses unless
+the scratch root is on the same volume as PATH. --execute stores its receipt in Membus under --op-id.";
 
 #[derive(Debug)]
 enum CliError {
@@ -119,6 +125,7 @@ enum Command {
         /// `None` is a dry run.
         op_id: Option<String>,
         policy: GcPolicy,
+        require_volume: Option<PathBuf>,
     },
 }
 
@@ -128,6 +135,7 @@ enum ArtifactOperation {
     Put(String, PathBuf),
     Get(String),
     Consume(String, String),
+    Lease(Token),
     Reap,
     Footprint {
         idle_after_ms: u64,
@@ -251,7 +259,9 @@ fn flag_arity(name: &str) -> Option<usize> {
         | "growth-bytes" | "closure-bytes" | "new-keys" | "id" | "text-file"
         | "registration-ref" | "closure-ref" | "scratch-root" | "disk-budget-bytes"
         | "artifact-limit" | "retention-ms" | "artifact-file" | "consumption-ref"
-        | "idle-after-ms" | "warn-free-bytes" | "path" | "target-free-bytes" => Some(1),
+        | "idle-after-ms" | "warn-free-bytes" | "path" | "target-free-bytes" | "require-volume" => {
+            Some(1)
+        }
         "dry-run" | "execute" => Some(0),
         "holder-session" | "holder-alias" | "session" | "alias" => Some(2),
         "bound-session" => None,
@@ -522,6 +532,7 @@ fn parse_artifact(
         "put" => (4, &["artifact-file"]),
         "get" => (4, &[]),
         "consume" => (4, &["consumption-ref"]),
+        "lease" => (3, &["session"]),
         "footprint" => (3, &["idle-after-ms", "warn-free-bytes"]),
         "reclaim-plan" => (3, &["warn-free-bytes"]),
         _ => return Err(format!("unknown artifact operation: {verb}")),
@@ -553,6 +564,7 @@ fn parse_artifact(
             positional[3].clone(),
             flag(options, "consumption-ref")?.into(),
         ),
+        "lease" => ArtifactOperation::Lease(token(values(options, "session")?)?),
         "footprint" => ArtifactOperation::Footprint {
             idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
             warn_below_bytes: number_or(options, "warn-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
@@ -591,6 +603,7 @@ fn parse_gc(
             "op-id",
             "target-free-bytes",
             "idle-after-ms",
+            "require-volume",
         ],
     )?;
     let op_id = match (
@@ -613,24 +626,32 @@ fn parse_gc(
             target_free_bytes: number_or(options, "target-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
             idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
         },
+        require_volume: options
+            .contains_key("require-volume")
+            .then(|| flag(options, "require-volume").map(PathBuf::from))
+            .transpose()?,
     })
 }
 
 /// Run one collection and print its receipt. A failed execution still prints its stored
-/// receipt, then exits non-zero.
+/// receipt, then exits non-zero. A volume guard mismatch fails before any read or removal.
 async fn run_gc(
     endpoint: membus::Endpoint,
     root: PathBuf,
     caller: String,
     op_id: Option<String>,
     policy: GcPolicy,
+    require_volume: Option<PathBuf>,
 ) -> std::result::Result<(), CliError> {
     let runtime = |e: Error| CliError::Runtime(e.to_string());
     let client = membus::Client::connect(&endpoint)
         .await
         .map_err(|e| CliError::Runtime(e.to_string()))?;
-    let gc =
+    let mut gc =
         ScratchGc::new(client, v2_resident::DEFAULT_NAMESPACE, &root, &caller).map_err(runtime)?;
+    if let Some(volume) = &require_volume {
+        gc = gc.with_volume_guard(volume).map_err(runtime)?;
+    }
     let receipt = match &op_id {
         Some(op_id) => gc.execute(op_id, policy).await,
         None => gc.dry_run(policy).await,
@@ -765,6 +786,9 @@ async fn run_artifact(
         ArtifactOperation::Init(policy) => serde_json::to_string(&artifacts.init(policy).await?),
         ArtifactOperation::Usage => serde_json::to_string(&artifacts.usage().await?),
         ArtifactOperation::Reap => serde_json::to_string(&artifacts.reap().await?),
+        ArtifactOperation::Lease(session) => {
+            serde_json::to_string(&artifacts.lease(&session).await?)
+        }
         ArtifactOperation::Put(id, path) => {
             let file = std::fs::File::open(path).map_err(|e| Error::Unavailable(e.to_string()))?;
             serde_json::to_string(&artifacts.publish(&id, file).await?)
@@ -928,11 +952,19 @@ fn run() -> std::result::Result<(), CliError> {
             caller,
             op_id,
             policy,
+            require_volume,
         } => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| CliError::Runtime(e.to_string()))?
-            .block_on(run_gc(endpoint, root, caller, op_id, policy)),
+            .block_on(run_gc(
+                endpoint,
+                root,
+                caller,
+                op_id,
+                policy,
+                require_volume,
+            )),
         Command::Artifact {
             endpoint,
             root,

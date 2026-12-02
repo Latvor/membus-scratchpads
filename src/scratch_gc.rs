@@ -1,10 +1,20 @@
-//! Watermark-targeted garbage collection of consumed, expired run artifact payloads.
+//! Watermark-targeted garbage collection of settled run artifact payloads.
 //!
-//! A collection covers every run that the calling owner holds in one scratch root. Its only
-//! candidates are payloads whose explicit consumption receipt has passed its retention
-//! deadline (or whose removal an earlier reap already fenced). Unconsumed payloads, active
-//! or idle, in-flight write reservations, consumed payloads inside their retention window,
-//! runs of other owners, untracked files, run locks and directories are never removed.
+//! A collection covers every run that the calling owner holds in one scratch root. A payload
+//! is a candidate only in one of two categories:
+//!
+//! - **consumed-expired**: an explicit consumption receipt has passed its retention deadline
+//!   (or an earlier reap already fenced its removal);
+//! - **orphaned**: every session that leases the run carries an explicit closure witness,
+//!   nothing in the run was written after the last closure, and the run's retention has
+//!   passed since that closure.
+//!
+//! A run that any open session leases, active or idle, or whose leased session is unknown,
+//! is never touched: none of its payloads is a candidate, whatever its state, and the
+//! lock-held re-check before each removal refuses it again. Unleased and closed runs keep
+//! unconsumed payloads (active or idle), in-flight write reservations and consumed payloads
+//! inside their retention window. Runs of other owners, untracked files, run locks,
+//! directories and held scratchpad documents are never removed.
 //!
 //! Selection is deterministic. Candidates are ordered by eligibility time, run hash and
 //! artifact ID. The free-space deficit is the target (700 GB by default) minus the space
@@ -12,9 +22,10 @@
 //! ordered candidates whose measured payload bytes cover the deficit is selected; nothing is
 //! selected when the target is already met. A dry run reports exactly that selection and
 //! changes nothing. An execution re-checks every selected payload under its run lock,
-//! removes it through the same fenced path as an explicit reap, stops at the first error,
-//! and stores a structured reclamation receipt in Membus under its operation ID.
+//! removes it, stops at the first error, and stores a structured reclamation receipt in
+//! Membus under its operation ID.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,16 +33,17 @@ use membus::{Ack, Client, ExpectedVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::disk_telemetry::{
-    watermark, ClassTotals, DEFAULT_IDLE_AFTER_MS, DEFAULT_WARN_FREE_BYTES,
+    watermark, ClassTotals, RetentionClass, DEFAULT_IDLE_AFTER_MS, DEFAULT_WARN_FREE_BYTES,
 };
 use crate::run_artifacts::{
-    bind_root, decode, map_membus_err, now_ms, run_binding, scan_all, ArtifactRun, ExpiredPayload,
-    Reclaimed, RUN_PREFIX,
+    bind_root, decode, map_membus_err, now_ms, run_binding, scan_all, ArtifactRun, ReclaimCategory,
+    ReclaimablePayload, Reclaimed, RunStanding, RUN_PREFIX,
 };
-use crate::{digest, identifier, json, Error, Result};
+use crate::v2_resident::ScratchpadsV2;
+use crate::{digest, identifier, json, Capacity, Error, Result, Token};
 
 /// Receipt schema version.
-pub const GC_RECEIPT_FORMAT: u32 = 1;
+pub const GC_RECEIPT_FORMAT: u32 = 2;
 
 /// Key prefix of stored reclamation receipts.
 pub const GC_RECEIPT_PREFIX: &str = "scratch-gc/v1/";
@@ -65,8 +77,8 @@ pub enum GcOutcome {
 pub struct GcPolicy {
     /// Free space to reach on the scratch root's volume, in bytes.
     pub target_free_bytes: u64,
-    /// Unconsumed payloads without a write for this long are reported as idle. Both active
-    /// and idle payloads are always retained; the interval only labels them.
+    /// Unconsumed payloads and sessions without a write for this long are reported as idle.
+    /// Active and idle are both always retained; the interval only labels them.
     pub idle_after_ms: u64,
 }
 
@@ -89,6 +101,9 @@ pub struct VolumeSpace {
 /// Reads the space of the volume holding a path.
 pub type FreeSpaceProbe = Arc<dyn Fn(&Path) -> Result<VolumeSpace> + Send + Sync>;
 
+/// Called with each selected item immediately before an execution removes it.
+pub type RemovalObserver = Arc<dyn Fn(&GcItem) + Send + Sync>;
+
 /// Probe the real volume through the operating system.
 pub fn volume_probe() -> FreeSpaceProbe {
     Arc::new(|path| {
@@ -100,19 +115,106 @@ pub fn volume_probe() -> FreeSpaceProbe {
     })
 }
 
+/// Exact decimal gigabytes of a byte count, as a string with nine fractional digits.
+pub fn decimal_gb(bytes: u64) -> String {
+    format!("{}.{:09}", bytes / BYTES_PER_GB, bytes % BYTES_PER_GB)
+}
+
 /// One selected payload. In a dry run it would be removed; in an execution it was removed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcItem {
     /// Run hash, which is also the run's directory name under the scratch root.
     pub run: String,
     pub id: String,
-    /// The explicit consumption receipt that makes the payload eligible.
+    #[serde(default)]
+    pub category: ReclaimCategory,
+    /// The explicit consumption receipt or session closure digest that makes it eligible.
     pub evidence: String,
     pub eligible_at_ms: u64,
     /// Logical bytes charged to the run budget.
     pub logical_bytes: u64,
     /// Exact length of the payload file, or `None` when it was already absent.
     pub file_bytes: Option<u64>,
+}
+
+/// Payload totals of one reclamation category.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryTotals {
+    pub count: u64,
+    pub logical_bytes: u64,
+    /// Exact bytes of the measured payload files.
+    pub file_bytes: u64,
+    /// `file_bytes` in exact decimal gigabytes.
+    pub file_gb: String,
+}
+
+impl Default for CategoryTotals {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            logical_bytes: 0,
+            file_bytes: 0,
+            file_gb: decimal_gb(0),
+        }
+    }
+}
+
+impl CategoryTotals {
+    fn add(&mut self, logical_bytes: u64, file_bytes: Option<u64>) -> Result<()> {
+        self.count = self.count.checked_add(1).ok_or(Error::Corrupt)?;
+        self.logical_bytes = checked(self.logical_bytes, logical_bytes)?;
+        self.file_bytes = checked(self.file_bytes, file_bytes.unwrap_or(0))?;
+        self.file_gb = decimal_gb(self.file_bytes);
+        Ok(())
+    }
+}
+
+/// Payload totals per reclamation category.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryReport {
+    pub consumed_expired: CategoryTotals,
+    pub orphaned: CategoryTotals,
+    pub total: CategoryTotals,
+}
+
+impl CategoryReport {
+    fn add(&mut self, category: ReclaimCategory, logical: u64, file: Option<u64>) -> Result<()> {
+        match category {
+            ReclaimCategory::ConsumedExpired => self.consumed_expired.add(logical, file)?,
+            ReclaimCategory::Orphaned => self.orphaned.add(logical, file)?,
+        }
+        self.total.add(logical, file)
+    }
+}
+
+/// Session holders registered by the owner, plus leased sessions with no readable holder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCounts {
+    /// Open, with a holder or leased-run write within the idle interval.
+    pub active: u64,
+    /// Open, with no holder or leased-run write within the idle interval. Still protected.
+    pub idle: u64,
+    /// Ended by an explicit closure witness.
+    pub closed: u64,
+    /// Named by a lease but not registered to this owner. Treated as live.
+    pub unknown: u64,
+}
+
+impl SessionCounts {
+    /// Sessions whose leased runs a collection never touches.
+    pub fn protected(&self) -> u64 {
+        self.active + self.idle + self.unknown
+    }
+}
+
+/// The owner's runs in this root, by standing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCounts {
+    pub unleased: u64,
+    /// Leased by a live session: never touched.
+    pub live_session: u64,
+    pub closed_pending: u64,
+    pub orphaned: u64,
 }
 
 /// Scratchpads left in place, as counts and logical bytes.
@@ -124,9 +226,12 @@ pub struct GcSkips {
     pub idle_unfinished: ClassTotals,
     /// Consumed payloads still inside their retention window.
     pub unexpired: ClassTotals,
+    /// Every payload of a run leased by a live (active, idle or unknown) session.
+    #[serde(default)]
+    pub live_session: ClassTotals,
     /// Eligible payloads not needed to reach the target.
     pub beyond_target: ClassTotals,
-    /// Selected payloads whose record changed before the lock-held re-check.
+    /// Selected payloads whose run or record changed before the lock-held re-check.
     pub changed: ClassTotals,
     /// Runs in this scratch root that belong to another owner. They are never opened.
     pub foreign_runs: u64,
@@ -142,20 +247,38 @@ pub struct GcReceipt {
     pub namespace: String,
     pub owner: String,
     pub root_binding: String,
+    /// True when the scratch root was verified to be on the operator's guarded volume.
+    #[serde(default)]
+    pub volume_guarded: bool,
     pub policy: GcPolicy,
     pub outcome: GcOutcome,
     pub error: Option<String>,
     pub runs_scanned: u64,
+    #[serde(default)]
+    pub runs: RunCounts,
+    #[serde(default)]
+    pub sessions: SessionCounts,
+    /// Active, idle and unknown sessions: their leased runs are never touched.
+    #[serde(default)]
+    pub protected_live_sessions: u64,
     pub pre_available_bytes: u64,
     pub total_bytes: u64,
     /// Target minus the space available before selection, or zero.
     pub deficit_bytes: u64,
+    /// Every eligible payload, selected or not, per category.
+    #[serde(default)]
+    pub reclaimable: CategoryReport,
+    /// Selected payloads (dry run) or removed payloads (execution), per category.
+    #[serde(default)]
+    pub selected: CategoryReport,
     /// Selected payloads in removal order.
     pub items: Vec<GcItem>,
     /// Payload files unlinked (projected for a dry run).
     pub files_removed: u64,
     /// Exact bytes of the unlinked payload files (projected for a dry run).
     pub bytes_reclaimed: u64,
+    #[serde(default)]
+    pub bytes_reclaimed_gb: String,
     /// Logical bytes returned to run budgets (projected for a dry run).
     pub budget_released_bytes: u64,
     /// Selected payloads whose file was already absent.
@@ -163,10 +286,17 @@ pub struct GcReceipt {
     pub skipped: GcSkips,
     /// Space available before selection plus the reclaimed bytes.
     pub projected_available_bytes: u64,
+    /// Free-space gain the reclaimed bytes account for.
+    #[serde(default)]
+    pub projected_free_space_delta_bytes: u64,
     /// Space measured after the collection, when the volume could be read.
     pub post_available_bytes: Option<u64>,
     /// `post_available_bytes` in whole decimal gigabytes, rounded down.
     pub post_free_gb: Option<u64>,
+    /// Measured change in available space: post minus pre. Other writers on the volume also
+    /// move it, and a dry run reports only their effect.
+    #[serde(default)]
+    pub free_space_delta_bytes: Option<i64>,
     /// True when the measured post-collection space meets the target.
     pub target_met: bool,
     pub started_at_ms: u64,
@@ -176,7 +306,9 @@ pub struct GcReceipt {
 impl GcReceipt {
     /// Number of payloads that a dry run or execution kept because they are still live.
     pub fn skipped_live(&self) -> u64 {
-        self.skipped.active.count + self.skipped.idle_unfinished.count
+        self.skipped.active.count
+            + self.skipped.idle_unfinished.count
+            + self.skipped.live_session.count
     }
 }
 
@@ -209,7 +341,7 @@ struct GcRecord {
 
 struct Candidate {
     run: String,
-    payload: ExpiredPayload,
+    payload: ReclaimablePayload,
 }
 
 impl Candidate {
@@ -217,7 +349,8 @@ impl Candidate {
         GcItem {
             run: self.run.clone(),
             id: self.payload.id.clone(),
-            evidence: format!("consumption:{}", self.payload.reference),
+            category: self.payload.category,
+            evidence: self.payload.evidence.clone(),
             eligible_at_ms: self.payload.eligible_at_ms,
             logical_bytes: self.payload.logical_bytes,
             file_bytes,
@@ -233,6 +366,8 @@ pub struct ScratchGc {
     root_binding: String,
     owner: String,
     probe: FreeSpaceProbe,
+    observer: Option<RemovalObserver>,
+    volume_guarded: bool,
 }
 
 impl ScratchGc {
@@ -246,6 +381,8 @@ impl ScratchGc {
             root_binding,
             owner: owner.into(),
             probe: volume_probe(),
+            observer: None,
+            volume_guarded: false,
         })
     }
 
@@ -253,6 +390,24 @@ impl ScratchGc {
     pub fn with_probe(mut self, probe: FreeSpaceProbe) -> Self {
         self.probe = probe;
         self
+    }
+
+    /// Observe each selected item immediately before an execution removes it.
+    pub fn with_removal_observer(mut self, observer: RemovalObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Refuse to operate unless the scratch root lives on the same volume as `volume`, any
+    /// existing path on the volume the operator intends to reclaim.
+    pub fn with_volume_guard(mut self, volume: &Path) -> Result<Self> {
+        if volume_identity(&self.root)? != volume_identity(volume)? {
+            return Err(Error::Invalid(
+                "the scratch root is not on the guarded volume".into(),
+            ));
+        }
+        self.volume_guarded = true;
+        Ok(self)
     }
 
     /// Report what an execution with the same policy would remove. Changes nothing.
@@ -326,22 +481,31 @@ impl ScratchGc {
             namespace: self.namespace.clone(),
             owner: self.owner.clone(),
             root_binding: self.root_binding.clone(),
+            volume_guarded: self.volume_guarded,
             policy,
             outcome: GcOutcome::TargetAlreadyMet,
             error: None,
             runs_scanned: 0,
+            runs: RunCounts::default(),
+            sessions: SessionCounts::default(),
+            protected_live_sessions: 0,
             pre_available_bytes: 0,
             total_bytes: 0,
             deficit_bytes: 0,
+            reclaimable: CategoryReport::default(),
+            selected: CategoryReport::default(),
             items: Vec::new(),
             files_removed: 0,
             bytes_reclaimed: 0,
+            bytes_reclaimed_gb: decimal_gb(0),
             budget_released_bytes: 0,
             missing_payloads: 0,
             skipped: GcSkips::default(),
             projected_available_bytes: 0,
+            projected_free_space_delta_bytes: 0,
             post_available_bytes: None,
             post_free_gb: None,
+            free_space_delta_bytes: None,
             target_met: false,
             started_at_ms,
             finished_at_ms: started_at_ms,
@@ -366,6 +530,12 @@ impl ScratchGc {
                 &b.payload.id,
             ))
         });
+        for c in &candidates {
+            let p = &c.payload;
+            receipt
+                .reclaimable
+                .add(p.category, p.logical_bytes, p.file_bytes)?;
+        }
         let sizes: Vec<u64> = candidates
             .iter()
             .map(|c| c.payload.file_bytes.unwrap_or(0))
@@ -382,15 +552,10 @@ impl ScratchGc {
             let file_bytes = match receipt.mode {
                 GcMode::DryRun => candidate.payload.file_bytes,
                 GcMode::Execute => {
-                    let run = ArtifactRun::bound(
-                        self.client.clone(),
-                        &self.namespace,
-                        &self.root,
-                        self.root_binding.clone(),
-                        &candidate.run,
-                        &self.owner,
-                    );
-                    match run.reclaim_expired(&candidate.payload).await? {
+                    if let Some(observer) = &self.observer {
+                        observer(&candidate.item(candidate.payload.file_bytes));
+                    }
+                    match self.run(&candidate.run).reclaim(&candidate.payload).await? {
                         Reclaimed::Removed { file_bytes } => file_bytes,
                         Reclaimed::Changed => {
                             receipt
@@ -414,10 +579,15 @@ impl ScratchGc {
         Ok(())
     }
 
-    /// Classify every run of this owner in this root. Fails closed before any removal.
+    /// Classify every run of this owner in this root and every session holder the owner
+    /// registered. Fails closed before any removal.
     async fn survey(&self, receipt: &mut GcReceipt) -> Result<Vec<Candidate>> {
         let now = now_ms()?;
+        let idle_after_ms = receipt.policy.idle_after_ms;
         let mut candidates = Vec::new();
+        // Sessions whose leased run had a write within the idle interval.
+        let mut recent = BTreeSet::new();
+        let mut leased = BTreeSet::new();
         let rows = scan_all(&self.client, &self.namespace, RUN_PREFIX.as_bytes()).await?;
         for row in rows {
             let run_hash = row
@@ -436,24 +606,88 @@ impl ScratchGc {
                 continue;
             }
             receipt.runs_scanned += 1;
-            let run = ArtifactRun::bound(
-                self.client.clone(),
-                &self.namespace,
-                &self.root,
-                self.root_binding.clone(),
-                &run_hash,
-                &self.owner,
-            );
-            let survey = run.survey(receipt.policy.idle_after_ms, now).await?;
-            merge(&mut receipt.skipped.active, survey.active)?;
-            merge(&mut receipt.skipped.idle_unfinished, survey.idle_unfinished)?;
-            merge(&mut receipt.skipped.unexpired, survey.unexpired)?;
-            candidates.extend(survey.expired.into_iter().map(|payload| Candidate {
+            let survey = self.run(&run_hash).survey(idle_after_ms, now).await?;
+            let counter = match survey.standing {
+                RunStanding::Unleased => &mut receipt.runs.unleased,
+                RunStanding::LiveSession => &mut receipt.runs.live_session,
+                RunStanding::ClosedPending => &mut receipt.runs.closed_pending,
+                RunStanding::Orphaned => &mut receipt.runs.orphaned,
+            };
+            *counter += 1;
+            let wrote_recently = survey.last_write_ms.is_some_and(|written| {
+                RetentionClass::unfinished(written, now, idle_after_ms) == RetentionClass::Active
+            });
+            for session in survey.leases {
+                if wrote_recently {
+                    recent.insert(session.clone());
+                }
+                leased.insert(session);
+            }
+            let skipped = &mut receipt.skipped;
+            merge(&mut skipped.active, survey.active)?;
+            merge(&mut skipped.idle_unfinished, survey.idle_unfinished)?;
+            merge(&mut skipped.unexpired, survey.unexpired)?;
+            merge(&mut skipped.live_session, survey.live_session)?;
+            candidates.extend(survey.candidates.into_iter().map(|payload| Candidate {
                 run: run_hash.clone(),
                 payload,
             }));
         }
+        receipt.sessions = self
+            .count_sessions(now, idle_after_ms, &recent, &leased)
+            .await?;
+        receipt.protected_live_sessions = receipt.sessions.protected();
         Ok(candidates)
+    }
+
+    /// Classify the owner's session holders. Sessions named by a lease but not registered to
+    /// this owner are unknown, which retains their runs exactly like an open session.
+    async fn count_sessions(
+        &self,
+        now: u64,
+        idle_after_ms: u64,
+        recent: &BTreeSet<Token>,
+        leased: &BTreeSet<Token>,
+    ) -> Result<SessionCounts> {
+        let core = ScratchpadsV2::new(
+            self.client.clone(),
+            self.namespace.clone(),
+            Capacity::default(),
+        );
+        let owned: BTreeMap<Token, _> = core
+            .session_holders()
+            .await?
+            .into_iter()
+            .filter(|(holder, _)| holder.owner_claim == self.owner)
+            .map(|(holder, stat)| (holder.token, (holder.closure_ref, stat.written_at_ms)))
+            .collect();
+        let mut counts = SessionCounts::default();
+        for (token, (closure_ref, written_at_ms)) in &owned {
+            let slot = if closure_ref.is_some() {
+                &mut counts.closed
+            } else if recent.contains(token)
+                || RetentionClass::unfinished(*written_at_ms, now, idle_after_ms)
+                    == RetentionClass::Active
+            {
+                &mut counts.active
+            } else {
+                &mut counts.idle
+            };
+            *slot += 1;
+        }
+        counts.unknown = leased.iter().filter(|t| !owned.contains_key(*t)).count() as u64;
+        Ok(counts)
+    }
+
+    fn run(&self, run_hash: &str) -> ArtifactRun {
+        ArtifactRun::bound(
+            self.client.clone(),
+            &self.namespace,
+            &self.root,
+            self.root_binding.clone(),
+            run_hash,
+            &self.owner,
+        )
     }
 
     /// Measure the volume after the collection and stamp the receipt.
@@ -461,10 +695,14 @@ impl ScratchGc {
         receipt.projected_available_bytes = receipt
             .pre_available_bytes
             .saturating_add(receipt.bytes_reclaimed);
+        receipt.projected_free_space_delta_bytes = receipt.bytes_reclaimed;
+        receipt.bytes_reclaimed_gb = decimal_gb(receipt.bytes_reclaimed);
         receipt.finished_at_ms = now_ms()?.max(receipt.started_at_ms);
         let space = (self.probe)(&self.root)?;
         receipt.post_available_bytes = Some(space.available_bytes);
         receipt.post_free_gb = Some(space.available_bytes / BYTES_PER_GB);
+        let delta = i128::from(space.available_bytes) - i128::from(receipt.pre_available_bytes);
+        receipt.free_space_delta_bytes = Some(delta.clamp(i64::MIN.into(), i64::MAX.into()) as i64);
         receipt.target_met = space.available_bytes >= receipt.policy.target_free_bytes;
         Ok(())
     }
@@ -497,26 +735,66 @@ pub fn select(sizes: &[u64], deficit: u64) -> usize {
     sizes.len()
 }
 
-fn record_removal(receipt: &mut GcReceipt, item: GcItem) -> Result<()> {
-    let add = |total: &mut u64, bytes: u64| -> Result<()> {
-        *total = total.checked_add(bytes).ok_or(Error::Corrupt)?;
-        Ok(())
+/// Identity of the volume holding an existing path: the drive or share on Windows, the
+/// device number elsewhere.
+pub fn volume_identity(path: &Path) -> Result<String> {
+    let unavailable = |err: std::io::Error| Error::Unavailable(err.to_string());
+    let canonical = path.canonicalize().map_err(unavailable)?;
+    #[cfg(windows)]
+    {
+        prefix_identity(&canonical)
+            .ok_or_else(|| Error::Invalid("path has no drive or share prefix".into()))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(canonical.metadata().map_err(unavailable)?.dev().to_string())
+    }
+}
+
+/// Drive letter or share of an absolute Windows path, normalized for comparison.
+#[cfg(windows)]
+fn prefix_identity(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
     };
+    Some(match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+            format!("{}:", drive.to_ascii_uppercase() as char)
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+            r"\\{}\{}",
+            server.to_string_lossy().to_uppercase(),
+            share.to_string_lossy().to_uppercase()
+        ),
+        _ => prefix.as_os_str().to_string_lossy().to_uppercase(),
+    })
+}
+
+fn record_removal(receipt: &mut GcReceipt, item: GcItem) -> Result<()> {
     match item.file_bytes {
         Some(bytes) => {
             receipt.files_removed += 1;
-            add(&mut receipt.bytes_reclaimed, bytes)?;
+            receipt.bytes_reclaimed = checked(receipt.bytes_reclaimed, bytes)?;
         }
         None => receipt.missing_payloads += 1,
     }
-    add(&mut receipt.budget_released_bytes, item.logical_bytes)?;
+    receipt.budget_released_bytes = checked(receipt.budget_released_bytes, item.logical_bytes)?;
+    receipt
+        .selected
+        .add(item.category, item.logical_bytes, item.file_bytes)?;
     receipt.items.push(item);
     Ok(())
 }
 
+fn checked(total: u64, more: u64) -> Result<u64> {
+    total.checked_add(more).ok_or(Error::Corrupt)
+}
+
 fn merge(total: &mut ClassTotals, more: ClassTotals) -> Result<()> {
-    total.count = total.count.checked_add(more.count).ok_or(Error::Corrupt)?;
-    total.bytes = total.bytes.checked_add(more.bytes).ok_or(Error::Corrupt)?;
+    total.count = checked(total.count, more.count)?;
+    total.bytes = checked(total.bytes, more.bytes)?;
     Ok(())
 }
 
@@ -550,6 +828,15 @@ mod tests {
     }
 
     #[test]
+    fn decimal_gigabytes_are_exact() {
+        assert_eq!(decimal_gb(0), "0.000000000");
+        assert_eq!(decimal_gb(3), "0.000000003");
+        assert_eq!(decimal_gb(1_500_000_000), "1.500000000");
+        assert_eq!(decimal_gb(700 * BYTES_PER_GB), "700.000000000");
+        assert_eq!(decimal_gb(u64::MAX), "18446744073.709551615");
+    }
+
+    #[test]
     fn run_hashes_are_exact_lowercase_sha256_hex() {
         assert!(is_run_hash(&digest(b"run")));
         assert!(!is_run_hash(&digest(b"run").to_uppercase()));
@@ -558,10 +845,50 @@ mod tests {
     }
 
     #[test]
-    fn removals_count_files_bytes_and_missing_payloads() {
-        let gc_item = |file_bytes| GcItem {
+    fn protected_sessions_are_active_idle_and_unknown() {
+        let counts = SessionCounts {
+            active: 2,
+            idle: 3,
+            closed: 7,
+            unknown: 1,
+        };
+        assert_eq!(counts.protected(), 6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_prefixes_compare_by_drive_or_share() {
+        let id = |p: &str| prefix_identity(Path::new(p));
+        assert_eq!(id(r"\\?\d:\scratch"), id(r"\\?\D:\other"));
+        assert_eq!(id(r"\\?\D:\scratch"), id(r"D:\scratch"));
+        assert_ne!(id(r"\\?\C:\scratch"), id(r"\\?\D:\scratch"));
+        assert_eq!(
+            id(r"\\?\UNC\host\share\a"),
+            id(r"\\HOST\SHARE\b"),
+            "verbatim and plain UNC name the same share"
+        );
+        assert_ne!(id(r"\\host\one\a"), id(r"\\host\two\a"));
+        assert_eq!(id(r"relative\path"), None);
+    }
+
+    #[test]
+    fn volume_guard_identity_matches_within_one_directory_tree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert_eq!(
+            volume_identity(dir.path()).unwrap(),
+            volume_identity(&child).unwrap()
+        );
+        assert!(volume_identity(&dir.path().join("absent")).is_err());
+    }
+
+    #[test]
+    fn removals_count_files_bytes_categories_and_missing_payloads() {
+        let gc_item = |file_bytes, category| GcItem {
             run: "r".into(),
             id: "a".into(),
+            category,
             evidence: "consumption:x".into(),
             eligible_at_ms: 1,
             logical_bytes: 4,
@@ -574,28 +901,41 @@ mod tests {
             namespace: String::new(),
             owner: String::new(),
             root_binding: String::new(),
+            volume_guarded: false,
             policy: GcPolicy::default(),
             outcome: GcOutcome::TargetAlreadyMet,
             error: None,
             runs_scanned: 0,
+            runs: RunCounts::default(),
+            sessions: SessionCounts::default(),
+            protected_live_sessions: 0,
             pre_available_bytes: 0,
             total_bytes: 0,
             deficit_bytes: 0,
+            reclaimable: CategoryReport::default(),
+            selected: CategoryReport::default(),
             items: Vec::new(),
             files_removed: 0,
             bytes_reclaimed: 0,
+            bytes_reclaimed_gb: decimal_gb(0),
             budget_released_bytes: 0,
             missing_payloads: 0,
             skipped: GcSkips::default(),
             projected_available_bytes: 0,
+            projected_free_space_delta_bytes: 0,
             post_available_bytes: None,
             post_free_gb: None,
+            free_space_delta_bytes: None,
             target_met: false,
             started_at_ms: 0,
             finished_at_ms: 0,
         };
-        record_removal(&mut receipt, gc_item(Some(4))).unwrap();
-        record_removal(&mut receipt, gc_item(None)).unwrap();
+        record_removal(
+            &mut receipt,
+            gc_item(Some(4), ReclaimCategory::ConsumedExpired),
+        )
+        .unwrap();
+        record_removal(&mut receipt, gc_item(None, ReclaimCategory::Orphaned)).unwrap();
         assert_eq!(
             (
                 receipt.files_removed,
@@ -606,9 +946,17 @@ mod tests {
             ),
             (1, 4, 8, 1, 2)
         );
+        assert_eq!(receipt.selected.consumed_expired.file_bytes, 4);
+        assert_eq!(receipt.selected.orphaned.count, 1);
+        assert_eq!(receipt.selected.orphaned.file_bytes, 0);
+        assert_eq!(receipt.selected.total.count, 2);
+        assert_eq!(receipt.selected.total.file_gb, "0.000000004");
         receipt.bytes_reclaimed = u64::MAX;
         assert_eq!(
-            record_removal(&mut receipt, gc_item(Some(1))),
+            record_removal(
+                &mut receipt,
+                gc_item(Some(1), ReclaimCategory::ConsumedExpired)
+            ),
             Err(Error::Corrupt)
         );
     }

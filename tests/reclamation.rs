@@ -835,7 +835,7 @@ async fn reclamation_cli_leases_guards_the_volume_and_prints_a_deterministic_rep
     assert!(first.status.success(), "{first:?}");
     let second = invoke(&dry_args);
     let text = String::from_utf8(first.stdout.clone()).unwrap();
-    assert!(text.starts_with(r#"{"format":2,"mode":"dry_run","op_id":null,"#));
+    assert!(text.starts_with(r#"{"format":3,"mode":"dry_run","op_id":null,"#));
     // The clock and the real volume's free space are inputs that other writers move; every
     // other field depends only on the stored state, which the dry runs do not change.
     let without_readings = |raw: &[u8]| {
@@ -843,6 +843,7 @@ async fn reclamation_cli_leases_guards_the_volume_and_prints_a_deterministic_rep
         let object = value.as_object_mut().unwrap();
         for reading in [
             "started_at_ms",
+            "surveyed_at_ms",
             "finished_at_ms",
             "pre_available_bytes",
             "deficit_bytes",
@@ -861,6 +862,7 @@ async fn reclamation_cli_leases_guards_the_volume_and_prints_a_deterministic_rep
         without_readings(&second.stdout)
     );
     let report: GcReceipt = serde_json::from_slice(&first.stdout).unwrap();
+    assert!((report.started_at_ms..=report.finished_at_ms).contains(&report.surveyed_at_ms));
     assert!(report.volume_guarded);
     assert_eq!(report.runs.live_session, 1);
     assert_eq!(report.sessions.idle, 1);
@@ -871,6 +873,16 @@ async fn reclamation_cli_leases_guards_the_volume_and_prints_a_deterministic_rep
         ClassTotals { count: 1, bytes: 3 }
     );
     assert!(file.exists());
+    let mut audit_args = dry_args;
+    audit_args[0] = "audit";
+    let audit = invoke(&audit_args);
+    assert!(audit.status.success(), "{audit:?}");
+    let audit: membus_scratchpads::reclaim_audit::AuditReport =
+        serde_json::from_slice(&audit.stdout).unwrap();
+    assert!(audit.verified, "{:?}", audit.verification.checks);
+    assert_eq!(audit.verification.live_payloads_selected, 0);
+    assert_eq!(audit.verification.live_payloads_verified, 1);
+    assert!(audit.verification.live_sessions[0].untouched);
 
     // A guard path that does not resolve refuses before any work.
     let missing = root.path().join("missing");

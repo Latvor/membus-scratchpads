@@ -32,7 +32,9 @@ const LOCK_FILE: &str = ".lock";
 /// Key prefix of every run record in a namespace. The suffix is the run hash.
 pub(crate) const RUN_PREFIX: &str = "artifact-run/v1/";
 /// Key prefix of run leases. The suffix is the run hash, then the session token digest.
-const LEASE_PREFIX: &str = "run-lease/v1/";
+pub(crate) const LEASE_PREFIX: &str = "run-lease/v1/";
+/// Key prefix of artifact records. The suffix is the run hash, then the artifact ID digest.
+pub(crate) const ARTIFACT_PREFIX: &str = "run-artifact/v1/";
 
 /// Why a payload may be reclaimed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -325,7 +327,7 @@ impl ArtifactRun {
             client,
             namespace: namespace.into(),
             run_key: format!("{RUN_PREFIX}{run_hash}").into_bytes(),
-            artifact_prefix: format!("run-artifact/v1/{run_hash}/"),
+            artifact_prefix: format!("{ARTIFACT_PREFIX}{run_hash}/"),
             lease_prefix: format!("{LEASE_PREFIX}{run_hash}/"),
             directory: root.join(run_hash),
             root_binding,

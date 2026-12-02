@@ -43,7 +43,7 @@ use crate::v2_resident::ScratchpadsV2;
 use crate::{digest, identifier, json, Capacity, Error, Result, Token};
 
 /// Receipt schema version.
-pub const GC_RECEIPT_FORMAT: u32 = 2;
+pub const GC_RECEIPT_FORMAT: u32 = 3;
 
 /// Key prefix of stored reclamation receipts.
 pub const GC_RECEIPT_PREFIX: &str = "scratch-gc/v1/";
@@ -300,6 +300,10 @@ pub struct GcReceipt {
     /// True when the measured post-collection space meets the target.
     pub target_met: bool,
     pub started_at_ms: u64,
+    /// The one clock reading every run and session was classified with. Zero when the
+    /// collection stopped before its survey.
+    #[serde(default)]
+    pub surveyed_at_ms: u64,
     pub finished_at_ms: u64,
 }
 
@@ -508,6 +512,7 @@ impl ScratchGc {
             free_space_delta_bytes: None,
             target_met: false,
             started_at_ms,
+            surveyed_at_ms: 0,
             finished_at_ms: started_at_ms,
         })
     }
@@ -583,6 +588,7 @@ impl ScratchGc {
     /// registered. Fails closed before any removal.
     async fn survey(&self, receipt: &mut GcReceipt) -> Result<Vec<Candidate>> {
         let now = now_ms()?;
+        receipt.surveyed_at_ms = now;
         let idle_after_ms = receipt.policy.idle_after_ms;
         let mut candidates = Vec::new();
         // Sessions whose leased run had a write within the idle interval.
@@ -928,6 +934,7 @@ mod tests {
             free_space_delta_bytes: None,
             target_met: false,
             started_at_ms: 0,
+            surveyed_at_ms: 0,
             finished_at_ms: 0,
         };
         record_removal(

@@ -3,6 +3,7 @@ use membus_scratchpads::{
     disk_telemetry::{
         self, WatermarkAdvisory, WatermarkLevel, DEFAULT_IDLE_AFTER_MS, DEFAULT_WARN_FREE_BYTES,
     },
+    reclaim_audit::ReclaimAudit,
     run_artifacts::{ArtifactRun, RunPolicy},
     scratch_gc::{GcOutcome, GcPolicy, ScratchGc},
     v2_resident::{ScratchpadsV2, MAX_BODY_V2},
@@ -63,6 +64,7 @@ scratch artifact footprint RUN [--idle-after-ms N] [--warn-free-bytes N] [artifa
 scratch artifact reclaim-plan RUN [--warn-free-bytes N] [artifact flags]
 scratch artifact lease RUN --session ID GENERATION [artifact flags]
 scratch artifact gc --dry-run | --execute --op-id ID [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
+scratch artifact audit --dry-run [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
 Artifact flags require --scratch-root DIR --caller CLAIM --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256.
 Use a private scratch root and one resident for that root. Put reserves logical payload bytes before copying.
 Get writes verified bytes to stdout. A successful consumer explicitly acknowledges with consume.
@@ -74,7 +76,11 @@ consumed payloads past their retention deadline and payloads of orphaned runs, w
 session is explicitly closed with no write since and whose retention has passed since that closure.
 A run leased by any open session, active or idle, is never touched. Unconsumed payloads of other
 runs, in-flight, unexpired and foreign payloads are never removed. --require-volume refuses unless
-the scratch root is on the same volume as PATH. --execute stores its receipt in Membus under --op-id.";
+the scratch root is on the same volume as PATH. --execute stores its receipt in Membus under --op-id.
+Audit runs the same dry run between two captures of the namespace and scratch root, reports free
+space against the target, and checks the selection against an independent oracle: nothing selected
+in a run leased by a live (active, idle or unknown) session, every total exact, nothing written or
+removed, and each live session's footprint digest unchanged. It exits 1 when any check fails.";
 
 #[derive(Debug)]
 enum CliError {
@@ -124,6 +130,13 @@ enum Command {
         caller: String,
         /// `None` is a dry run.
         op_id: Option<String>,
+        policy: GcPolicy,
+        require_volume: Option<PathBuf>,
+    },
+    Audit {
+        endpoint: membus::Endpoint,
+        root: PathBuf,
+        caller: String,
         policy: GcPolicy,
         require_volume: Option<PathBuf>,
     },
@@ -526,6 +539,9 @@ fn parse_artifact(
     if verb == "gc" {
         return parse_gc(positional, options, endpoint);
     }
+    if verb == "audit" {
+        return parse_audit(positional, options, endpoint);
+    }
     let (count, extra): (_, &[&str]) = match verb.as_str() {
         "init" => (3, &["disk-budget-bytes", "artifact-limit", "retention-ms"]),
         "usage" | "reap" => (3, &[]),
@@ -622,15 +638,56 @@ fn parse_gc(
         root: flag(options, "scratch-root")?.into(),
         caller: flag(options, "caller")?.into(),
         op_id,
-        policy: GcPolicy {
-            target_free_bytes: number_or(options, "target-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
-            idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
-        },
-        require_volume: options
-            .contains_key("require-volume")
-            .then(|| flag(options, "require-volume").map(PathBuf::from))
-            .transpose()?,
+        policy: gc_policy(options)?,
+        require_volume: require_volume(options)?,
     })
+}
+
+/// An audit is a dry run only, and says so explicitly.
+fn parse_audit(
+    positional: &[String],
+    options: &Options,
+    endpoint: membus::Endpoint,
+) -> std::result::Result<Command, String> {
+    check_positionals(positional, 2)?;
+    check_allowed_flags(
+        options,
+        &[
+            "pipe",
+            "endpoint",
+            "contract-digest",
+            "scratch-root",
+            "caller",
+            "dry-run",
+            "target-free-bytes",
+            "idle-after-ms",
+            "require-volume",
+        ],
+    )?;
+    if !options.contains_key("dry-run") {
+        return Err("audit requires --dry-run".into());
+    }
+    Ok(Command::Audit {
+        endpoint,
+        root: flag(options, "scratch-root")?.into(),
+        caller: flag(options, "caller")?.into(),
+        policy: gc_policy(options)?,
+        require_volume: require_volume(options)?,
+    })
+}
+
+fn gc_policy(options: &Options) -> std::result::Result<GcPolicy, String> {
+    Ok(GcPolicy {
+        target_free_bytes: number_or(options, "target-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+        idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
+    })
+}
+
+fn require_volume(options: &Options) -> std::result::Result<Option<PathBuf>, String> {
+    options
+        .contains_key("require-volume")
+        .then(|| flag(options, "require-volume").map(PathBuf::from))
+        .transpose()
 }
 
 /// Run one collection and print its receipt. A failed execution still prints its stored
@@ -672,6 +729,54 @@ async fn run_gc(
             receipt.post_available_bytes.unwrap_or(0),
             policy.target_free_bytes
         );
+    }
+    Ok(())
+}
+
+/// Run one audit and print its report. A failed check still prints the report, then exits 1.
+async fn run_audit(
+    endpoint: membus::Endpoint,
+    root: PathBuf,
+    caller: String,
+    policy: GcPolicy,
+    require_volume: Option<PathBuf>,
+) -> std::result::Result<(), CliError> {
+    let runtime = |e: Error| CliError::Runtime(e.to_string());
+    let client = membus::Client::connect(&endpoint)
+        .await
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let mut audit = ReclaimAudit::new(client, v2_resident::DEFAULT_NAMESPACE, &root, &caller)
+        .map_err(runtime)?;
+    if let Some(volume) = &require_volume {
+        audit = audit.with_volume_guard(volume).map_err(runtime)?;
+    }
+    let report = audit.dry_run(policy).await.map_err(runtime)?;
+    let output = serde_json::to_string(&report).map_err(|e| CliError::Runtime(e.to_string()))?;
+    println!("{output}");
+    let watermark = &report.watermark;
+    if watermark.level == WatermarkLevel::Warning {
+        eprintln!(
+            "advisory: volume {} has {} GB available, {} GB below the {} GB target; \
+             reclaiming the selection would leave it {} GB short",
+            watermark.volume,
+            watermark.available_gb,
+            watermark.deficit_gb,
+            watermark.target_free_gb,
+            watermark.shortfall_gb
+        );
+    }
+    if !report.verified {
+        let failed: Vec<&str> = report
+            .verification
+            .checks
+            .iter()
+            .filter(|check| !check.holds)
+            .map(|check| check.name.as_str())
+            .collect();
+        return Err(CliError::Runtime(format!(
+            "audit verification failed: {}",
+            failed.join(", ")
+        )));
     }
     Ok(())
 }
@@ -965,6 +1070,17 @@ fn run() -> std::result::Result<(), CliError> {
                 policy,
                 require_volume,
             )),
+        Command::Audit {
+            endpoint,
+            root,
+            caller,
+            policy,
+            require_volume,
+        } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| CliError::Runtime(e.to_string()))?
+            .block_on(run_audit(endpoint, root, caller, policy, require_volume)),
         Command::Artifact {
             endpoint,
             root,

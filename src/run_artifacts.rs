@@ -17,11 +17,47 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::disk_telemetry::{
-    watermark, Footprint, ReclaimCandidate, ReclaimPlan, RetentionClass, WatermarkAdvisory,
+    watermark, ClassTotals, Footprint, ReclaimCandidate, ReclaimPlan, RetentionClass,
+    WatermarkAdvisory,
 };
 use crate::{digest, identifier, json, Error, Result};
 
 const LOCK_FILE: &str = ".lock";
+/// Key prefix of every run record in a namespace. The suffix is the run hash.
+pub(crate) const RUN_PREFIX: &str = "artifact-run/v1/";
+
+/// A payload whose consumption receipt has expired, observed under its run lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExpiredPayload {
+    pub id: String,
+    /// Logical bytes charged to the run budget.
+    pub logical_bytes: u64,
+    pub reference: String,
+    pub eligible_at_ms: u64,
+    /// Exact length of the regular payload file, or `None` when it is already absent.
+    pub file_bytes: Option<u64>,
+}
+
+/// Read-only classification of one run for garbage collection.
+#[derive(Debug, Default)]
+pub(crate) struct RunSurvey {
+    pub expired: Vec<ExpiredPayload>,
+    /// In-flight write reservations and unconsumed payloads written within the idle interval.
+    pub active: ClassTotals,
+    /// Unconsumed payloads with no write within the idle interval. Always retained.
+    pub idle_unfinished: ClassTotals,
+    /// Consumed payloads still inside their retention window.
+    pub unexpired: ClassTotals,
+}
+
+/// Result of one lock-held reclamation attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reclaimed {
+    /// The payload was fenced, unlinked and tombstoned. `None` when no file remained.
+    Removed { file_bytes: Option<u64> },
+    /// The record no longer carries the surveyed expired receipt, so nothing was touched.
+    Changed,
+}
 
 /// Regular files observed in the run directory, compared with the run's artifact records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,18 +217,36 @@ impl ArtifactRun {
     ) -> Result<Self> {
         identifier(run_id)?;
         identifier(owner)?;
-        let root = root.canonicalize().map_err(io_error)?;
-        plain_path(&root, true)?;
+        let (root, root_binding) = bind_root(root)?;
         let run_hash = digest(&json(&(namespace, run_id))?);
-        Ok(Self {
+        Ok(Self::bound(
+            client,
+            namespace,
+            &root,
+            root_binding,
+            &run_hash,
+            owner,
+        ))
+    }
+
+    /// Address an existing run by its hash under an already canonical, validated root.
+    pub(crate) fn bound(
+        client: Client,
+        namespace: &str,
+        root: &Path,
+        root_binding: String,
+        run_hash: &str,
+        owner: &str,
+    ) -> Self {
+        Self {
             client,
             namespace: namespace.into(),
-            run_key: format!("artifact-run/v1/{run_hash}").into_bytes(),
+            run_key: format!("{RUN_PREFIX}{run_hash}").into_bytes(),
             artifact_prefix: format!("run-artifact/v1/{run_hash}/"),
             directory: root.join(run_hash),
-            root_binding: digest(root.as_os_str().as_encoded_bytes()),
+            root_binding,
             owner: owner.into(),
-        })
+        }
     }
 
     /// Provision an immutable budget. An exact retry returns the current usage.
@@ -281,7 +335,7 @@ impl ArtifactRun {
                     });
                 }
                 ArtifactState::Writing | ArtifactState::Removing(None) => {
-                    run_version = self
+                    (run_version, _) = self
                         .remove(&mut run, run_version, version, record, None)
                         .await?;
                 }
@@ -428,7 +482,7 @@ impl ArtifactRun {
                 };
                 let bytes = record.bytes;
                 let abandoned = receipt.is_none();
-                run_version = self
+                (run_version, _) = self
                     .remove(&mut run, run_version, version, record, receipt)
                     .await?;
                 result.abandoned += u64::from(abandoned);
@@ -521,37 +575,95 @@ impl ArtifactRun {
     }
 
     async fn scan(&self) -> Result<Vec<ScannedArtifact>> {
-        let mut artifacts = Vec::new();
-        let mut options = ScanOptions::default();
-        loop {
-            let page = self
-                .client
-                .scan_prefix(
-                    &self.namespace,
-                    self.artifact_prefix.as_bytes(),
-                    options.clone(),
-                    None,
-                )
-                .await
-                .map_err(map_membus_err)?;
-            for row in page.records {
-                let (_, record): (_, ArtifactRecord) = decode(&row)?;
-                if row.key != self.artifact_key(&record.id)? {
-                    return Err(Error::Corrupt);
-                }
-                artifacts.push(ScannedArtifact {
-                    written_at_ms: row.meta.ts_ms,
-                    record,
-                });
+        let prefix = self.artifact_prefix.as_bytes();
+        let rows = scan_all(&self.client, &self.namespace, prefix).await?;
+        let mut artifacts = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (_, record): (_, ArtifactRecord) = decode(&row)?;
+            if row.key != self.artifact_key(&record.id)? {
+                return Err(Error::Corrupt);
             }
-            match page.next_cursor {
-                Some(cursor) if options.after_key.as_ref().is_none_or(|old| cursor > *old) => {
-                    options.after_key = Some(cursor)
-                }
-                None if !page.truncated => return Ok(artifacts),
-                _ => return Err(Error::Corrupt),
-            }
+            artifacts.push(ScannedArtifact {
+                written_at_ms: row.meta.ts_ms,
+                record,
+            });
         }
+        Ok(artifacts)
+    }
+
+    /// Classify every artifact of the run under its lock and measure each expired payload
+    /// file. Writes no record and unlinks nothing. A non-regular payload entry fails closed.
+    pub(crate) async fn survey(&self, idle_after_ms: u64, now: u64) -> Result<RunSurvey> {
+        let lock = self.lock(false).await?;
+        self.run().await?;
+        let mut survey = RunSurvey::default();
+        for item in self.scan().await? {
+            let record = item.record;
+            let receipt = match &record.state {
+                ArtifactState::Writing | ArtifactState::Removing(None) => {
+                    survey.active.add(record.bytes)?;
+                    continue;
+                }
+                ArtifactState::Ready(_) => {
+                    let totals =
+                        match RetentionClass::unfinished(item.written_at_ms, now, idle_after_ms) {
+                            RetentionClass::Active => &mut survey.active,
+                            RetentionClass::IdleUnfinished => &mut survey.idle_unfinished,
+                            RetentionClass::OwnerCompleted => return Err(Error::Corrupt),
+                        };
+                    totals.add(record.bytes)?;
+                    continue;
+                }
+                ArtifactState::Consumed(_, receipt) if !expired(receipt, now) => {
+                    survey.unexpired.add(record.bytes)?;
+                    continue;
+                }
+                // A removal already fenced by an earlier reap only awaits its unlink.
+                ArtifactState::Consumed(_, receipt) | ArtifactState::Removing(Some(receipt)) => {
+                    receipt
+                }
+                ArtifactState::Removed(_) => continue,
+            };
+            survey.expired.push(ExpiredPayload {
+                logical_bytes: record.bytes,
+                reference: receipt.reference.clone(),
+                eligible_at_ms: receipt.expires_at_ms,
+                file_bytes: None,
+                id: record.id,
+            });
+        }
+        let directory = self.directory.clone();
+        let (_lock, survey) = blocking(lock, move || {
+            for payload in &mut survey.expired {
+                payload.file_bytes = payload_len(&directory.join(digest(payload.id.as_bytes())))?;
+            }
+            Ok(survey)
+        })
+        .await?;
+        Ok(survey)
+    }
+
+    /// Remove one surveyed payload only if, under the run lock, its record still carries the
+    /// same expired consumption receipt and logical size. Anything else is left untouched.
+    pub(crate) async fn reclaim_expired(&self, payload: &ExpiredPayload) -> Result<Reclaimed> {
+        let _lock = self.lock(false).await?;
+        let (run_version, mut run) = self.run().await?;
+        let Some((version, record)) = self.load_artifact(&payload.id).await? else {
+            return Ok(Reclaimed::Changed);
+        };
+        let now = now_ms()?;
+        let receipt = match &record.state {
+            ArtifactState::Consumed(_, receipt) if expired(receipt, now) => receipt.clone(),
+            ArtifactState::Removing(Some(receipt)) => receipt.clone(),
+            _ => return Ok(Reclaimed::Changed),
+        };
+        if receipt.reference != payload.reference || record.bytes != payload.logical_bytes {
+            return Ok(Reclaimed::Changed);
+        }
+        let (_, file_bytes) = self
+            .remove(&mut run, run_version, version, record, Some(receipt))
+            .await?;
+        Ok(Reclaimed::Removed { file_bytes })
     }
 
     async fn remove(
@@ -561,7 +673,7 @@ impl ArtifactRun {
         mut version: u64,
         mut record: ArtifactRecord,
         receipt: Option<Consumption>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Option<u64>)> {
         let key = self.artifact_key(&record.id)?;
         let expected = ExpectedVersion::Version(version);
         if !matches!(record.state, ArtifactState::Removing(_)) {
@@ -575,7 +687,7 @@ impl ArtifactRun {
             .checked_sub(record.bytes)
             .ok_or(Error::Corrupt)?;
         let path = self.payload(&record.id);
-        unlink(&path)?;
+        let unlinked = unlink(&path)?;
         run.usage.charged_bytes = remaining;
         let tombstone = match receipt {
             Some(receipt) => {
@@ -600,7 +712,7 @@ impl ArtifactRun {
                 tombstone,
             )
             .await?;
-        Ok(new_version)
+        Ok((new_version, unlinked))
     }
 
     async fn run(&self) -> Result<(u64, RunRecord)> {
@@ -788,7 +900,7 @@ fn observe_directory(
     Ok(observed)
 }
 
-fn decode<T: DeserializeOwned>(row: &StoredRecord) -> Result<(u64, T)> {
+pub(crate) fn decode<T: DeserializeOwned>(row: &StoredRecord) -> Result<(u64, T)> {
     Ok((
         row.meta.version,
         serde_json::from_slice(&row.value).map_err(|_| Error::Corrupt)?,
@@ -799,7 +911,7 @@ fn io_error(err: io::Error) -> Error {
     Error::Unavailable(err.to_string())
 }
 
-fn map_membus_err(err: MembusError) -> Error {
+pub(crate) fn map_membus_err(err: MembusError) -> Error {
     match err {
         MembusError::Conflict { .. } | MembusError::TxConflict(_) => Error::Conflict,
         MembusError::Corruption(_) => Error::Corrupt,
@@ -810,7 +922,7 @@ fn map_membus_err(err: MembusError) -> Error {
     }
 }
 
-fn now_ms() -> Result<u64> {
+pub(crate) fn now_ms() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -856,14 +968,62 @@ fn ensure_absent(path: &Path) -> Result<()> {
     }
 }
 
-fn unlink(path: &Path) -> Result<()> {
+/// Unlink a regular payload file and return its exact length, or `None` if it was absent.
+fn unlink(path: &Path) -> Result<Option<u64>> {
+    let Some(bytes) = payload_len(path)? else {
+        return Ok(None);
+    };
+    fs::remove_file(path).map_err(io_error)?;
+    Ok(Some(bytes))
+}
+
+/// Exact length of a regular payload file. Absence is `None`; any other entry is corrupt.
+fn payload_len(path: &Path) -> Result<Option<u64>> {
     match path.symlink_metadata() {
         Ok(meta) => {
             validate_path(&meta, false)?;
-            fs::remove_file(path).map_err(io_error)
+            Ok(Some(meta.len()))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(io_error(err)),
+    }
+}
+
+/// Canonicalize a scratch root, require a plain directory and derive its stable binding.
+pub(crate) fn bind_root(root: &Path) -> Result<(PathBuf, String)> {
+    let root = root.canonicalize().map_err(io_error)?;
+    plain_path(&root, true)?;
+    let binding = digest(root.as_os_str().as_encoded_bytes());
+    Ok((root, binding))
+}
+
+/// Owner and root binding of a stored run record, without exposing the record itself.
+pub(crate) fn run_binding(row: &StoredRecord) -> Result<(String, String)> {
+    let (_, record): (_, RunRecord) = decode(row)?;
+    Ok((record.owner, record.root_binding))
+}
+
+/// Read every record under `prefix`, failing closed on a cursor that does not advance.
+pub(crate) async fn scan_all(
+    client: &Client,
+    namespace: &str,
+    prefix: &[u8],
+) -> Result<Vec<StoredRecord>> {
+    let mut rows = Vec::new();
+    let mut options = ScanOptions::default();
+    loop {
+        let page = client
+            .scan_prefix(namespace, prefix, options.clone(), None)
+            .await
+            .map_err(map_membus_err)?;
+        rows.extend(page.records);
+        match page.next_cursor {
+            Some(cursor) if options.after_key.as_ref().is_none_or(|old| cursor > *old) => {
+                options.after_key = Some(cursor)
+            }
+            None if !page.truncated => return Ok(rows),
+            _ => return Err(Error::Corrupt),
+        }
     }
 }
 

@@ -54,7 +54,7 @@ pub struct ClassTotals {
 }
 
 impl ClassTotals {
-    fn add(&mut self, bytes: u64) -> Result<()> {
+    pub(crate) fn add(&mut self, bytes: u64) -> Result<()> {
         self.count = self.count.checked_add(1).ok_or(Error::Corrupt)?;
         self.bytes = self.bytes.checked_add(bytes).ok_or(Error::Corrupt)?;
         Ok(())

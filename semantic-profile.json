@@ -12,7 +12,8 @@
     "membus",
     "retention",
     "footprint",
-    "watermark"
+    "watermark",
+    "reclamation"
   ],
   "cohesive_data_globs": [],
   "flat_dispatcher_globs": [],
@@ -31,7 +32,12 @@
     },
     {
       "name": "resident",
-      "globs": ["src/v2_resident.rs", "src/run_artifacts.rs", "src/disk_telemetry.rs"]
+      "globs": [
+        "src/v2_resident.rs",
+        "src/run_artifacts.rs",
+        "src/disk_telemetry.rs",
+        "src/scratch_gc.rs"
+      ]
     },
     {
       "name": "verification",

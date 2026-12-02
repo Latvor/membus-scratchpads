@@ -4,6 +4,7 @@ use membus_scratchpads::{
         self, WatermarkAdvisory, WatermarkLevel, DEFAULT_IDLE_AFTER_MS, DEFAULT_WARN_FREE_BYTES,
     },
     run_artifacts::{ArtifactRun, RunPolicy},
+    scratch_gc::{GcOutcome, GcPolicy, ScratchGc},
     v2_resident::{ScratchpadsV2, MAX_BODY_V2},
     *,
 };
@@ -47,6 +48,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "idle-after-ms",
     "warn-free-bytes",
     "path",
+    "dry-run",
+    "execute",
+    "target-free-bytes",
 ];
 
 const ARTIFACT_HELP: &str = "scratch artifact init RUN --disk-budget-bytes N --artifact-limit N --retention-ms N [artifact flags]
@@ -56,10 +60,15 @@ scratch artifact get RUN ARTIFACT [artifact flags]
 scratch artifact consume RUN ARTIFACT --consumption-ref REF [artifact flags]
 scratch artifact footprint RUN [--idle-after-ms N] [--warn-free-bytes N] [artifact flags]
 scratch artifact reclaim-plan RUN [--warn-free-bytes N] [artifact flags]
+scratch artifact gc --dry-run | --execute --op-id ID [--target-free-bytes N] [--idle-after-ms N] [artifact flags]
 Artifact flags require --scratch-root DIR --caller CLAIM --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256.
 Use a private scratch root and one resident for that root. Put reserves logical payload bytes before copying.
 Get writes verified bytes to stdout. A successful consumer explicitly acknowledges with consume.
-Schedule reap for each run to unlink expired files and recover interrupted writes.";
+Schedule reap for each run to unlink expired files and recover interrupted writes.
+GC covers every run the caller owns in the scratch root and requires exactly one of --dry-run or --execute.
+It removes only consumed payloads past their retention deadline, oldest first, until the volume
+reaches --target-free-bytes (default 700000000000). Unconsumed, in-flight, unexpired and foreign
+payloads are never removed. --execute stores its reclamation receipt in Membus under --op-id.";
 
 #[derive(Debug)]
 enum CliError {
@@ -102,6 +111,14 @@ enum Command {
     DiskWatermark {
         path: PathBuf,
         warn_below_bytes: u64,
+    },
+    Gc {
+        endpoint: membus::Endpoint,
+        root: PathBuf,
+        caller: String,
+        /// `None` is a dry run.
+        op_id: Option<String>,
+        policy: GcPolicy,
     },
 }
 
@@ -234,7 +251,8 @@ fn flag_arity(name: &str) -> Option<usize> {
         | "growth-bytes" | "closure-bytes" | "new-keys" | "id" | "text-file"
         | "registration-ref" | "closure-ref" | "scratch-root" | "disk-budget-bytes"
         | "artifact-limit" | "retention-ms" | "artifact-file" | "consumption-ref"
-        | "idle-after-ms" | "warn-free-bytes" | "path" => Some(1),
+        | "idle-after-ms" | "warn-free-bytes" | "path" | "target-free-bytes" => Some(1),
+        "dry-run" | "execute" => Some(0),
         "holder-session" | "holder-alias" | "session" | "alias" => Some(2),
         "bound-session" => None,
         _ => None,
@@ -495,6 +513,9 @@ fn parse_artifact(
     endpoint: membus::Endpoint,
 ) -> std::result::Result<Command, String> {
     let verb = positional.get(1).ok_or("missing artifact operation")?;
+    if verb == "gc" {
+        return parse_gc(positional, options, endpoint);
+    }
     let (count, extra): (_, &[&str]) = match verb.as_str() {
         "init" => (3, &["disk-budget-bytes", "artifact-limit", "retention-ms"]),
         "usage" | "reap" => (3, &[]),
@@ -548,6 +569,90 @@ fn parse_artifact(
         caller: flag(options, "caller")?.into(),
         operation,
     })
+}
+
+/// Exactly one explicit mode. An execution needs an operation ID; a dry run refuses one.
+fn parse_gc(
+    positional: &[String],
+    options: &Options,
+    endpoint: membus::Endpoint,
+) -> std::result::Result<Command, String> {
+    check_positionals(positional, 2)?;
+    check_allowed_flags(
+        options,
+        &[
+            "pipe",
+            "endpoint",
+            "contract-digest",
+            "scratch-root",
+            "caller",
+            "dry-run",
+            "execute",
+            "op-id",
+            "target-free-bytes",
+            "idle-after-ms",
+        ],
+    )?;
+    let op_id = match (
+        options.contains_key("dry-run"),
+        options.contains_key("execute"),
+    ) {
+        (true, false) if options.contains_key("op-id") => {
+            return Err("--dry-run writes no receipt and takes no --op-id".into())
+        }
+        (true, false) => None,
+        (false, true) => Some(flag(options, "op-id")?.to_string()),
+        _ => return Err("gc requires exactly one of --dry-run or --execute".into()),
+    };
+    Ok(Command::Gc {
+        endpoint,
+        root: flag(options, "scratch-root")?.into(),
+        caller: flag(options, "caller")?.into(),
+        op_id,
+        policy: GcPolicy {
+            target_free_bytes: number_or(options, "target-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+            idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
+        },
+    })
+}
+
+/// Run one collection and print its receipt. A failed execution still prints its stored
+/// receipt, then exits non-zero.
+async fn run_gc(
+    endpoint: membus::Endpoint,
+    root: PathBuf,
+    caller: String,
+    op_id: Option<String>,
+    policy: GcPolicy,
+) -> std::result::Result<(), CliError> {
+    let runtime = |e: Error| CliError::Runtime(e.to_string());
+    let client = membus::Client::connect(&endpoint)
+        .await
+        .map_err(|e| CliError::Runtime(e.to_string()))?;
+    let gc =
+        ScratchGc::new(client, v2_resident::DEFAULT_NAMESPACE, &root, &caller).map_err(runtime)?;
+    let receipt = match &op_id {
+        Some(op_id) => gc.execute(op_id, policy).await,
+        None => gc.dry_run(policy).await,
+    }
+    .map_err(runtime)?;
+    let output = serde_json::to_string(&receipt).map_err(|e| CliError::Runtime(e.to_string()))?;
+    println!("{output}");
+    if receipt.outcome == GcOutcome::Failed {
+        return Err(CliError::Runtime(
+            receipt
+                .error
+                .unwrap_or_else(|| "garbage collection failed".into()),
+        ));
+    }
+    if !receipt.target_met {
+        eprintln!(
+            "advisory: {} available bytes after collection, below the {} byte target",
+            receipt.post_available_bytes.unwrap_or(0),
+            policy.target_free_bytes
+        );
+    }
+    Ok(())
 }
 
 fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
@@ -817,6 +922,17 @@ fn run() -> std::result::Result<(), CliError> {
             println!("{output}");
             Ok(())
         }
+        Command::Gc {
+            endpoint,
+            root,
+            caller,
+            op_id,
+            policy,
+        } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| CliError::Runtime(e.to_string()))?
+            .block_on(run_gc(endpoint, root, caller, op_id, policy)),
         Command::Artifact {
             endpoint,
             root,

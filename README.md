@@ -24,6 +24,25 @@ owner closure witness or consumption receipt; the explicit reconcile or reap doe
 any release. The watermark advises when available space drops below 700 GB
 (700,000,000,000 bytes, adjustable with `--warn-free-bytes`) and deletes nothing.
 
+## Watermark-Targeted Artifact GC
+
+`scratch_gc::ScratchGc` and `scratch artifact gc` collect every run the caller owns
+in one scratch root. Exactly one explicit mode is required: `--dry-run` reports the
+selection and changes nothing; `--execute --op-id ID` removes it. The only candidates
+are payloads whose explicit consumption receipt has passed its retention deadline.
+Unconsumed payloads (active or idle), in-flight write reservations, consumed payloads
+inside their retention window, other owners' runs, untracked files, run locks and
+directories are never removed, and the receipt counts each of them.
+
+Selection is deterministic. Candidates are ordered by eligibility time, run hash and
+artifact ID, and the shortest prefix whose measured file bytes cover the deficit to
+`--target-free-bytes` (default 700,000,000,000) is selected. Nothing is selected when the
+volume already meets the target. Execution re-checks each payload under its run lock,
+removes it through the fenced reap path and stops at the first error. The reclamation
+receipt (files removed, exact bytes reclaimed, budget released, skipped counts per
+class, pre- and post-collection free space) is stored in Membus under
+`scratch-gc/v1/`. A replay of the same operation ID returns the stored receipt.
+
 ## Architecture
 
 ### `v2_resident::ScratchpadsV2` (`membus.scratchpads/2`)

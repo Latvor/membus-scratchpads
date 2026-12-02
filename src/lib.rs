@@ -3,6 +3,7 @@
 //! transactions, `CF_BLOB` CAS bodies, and `idx_edge` reverse holder-to-document edges.
 pub mod disk_telemetry;
 pub mod run_artifacts;
+pub mod scratch_gc;
 pub mod v2_resident;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};

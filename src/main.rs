@@ -208,11 +208,15 @@ fn holder(m: &Options) -> std::result::Result<Holder, String> {
     }
 }
 fn validate_local_pipe_name(raw: &str) -> std::result::Result<String, String> {
-    let leaf = raw.strip_prefix(r"\\.\pipe\").ok_or_else(|| {
+    let suffix = raw.strip_prefix(r"\\.\pipe\").ok_or_else(|| {
         format!(
             "named pipe '{raw}' must use local device prefix '\\\\.\\pipe\\<name>' (remote UNC paths are refused)"
         )
     })?;
+    let leaf = suffix
+        .strip_prefix(r"LOCAL\")
+        .or_else(|| suffix.strip_prefix(r"Local\"))
+        .unwrap_or(suffix);
     if leaf.is_empty() {
         return Err("named pipe leaf name must not be empty".into());
     }
@@ -1258,6 +1262,9 @@ mod cli_tests {
             r"\\192.168.1.5\pipe\scratch",
             r"\\?\pipe\scratch",
             r"\\.\pipe\",
+            r"\\.\pipe\LOCAL\",
+            r"\\.\pipe\LOCAL\..\escape",
+            r"\\.\pipe\LOCAL\foo\bar",
             r"\\.\pipe\foo/bar",
             r"\\.\pipe\foo\bar",
             r"\\.\pipe\..",
@@ -1265,6 +1272,28 @@ mod cli_tests {
             "\\\\.\\pipe\\bad\0leaf",
             "relative-pipe",
         ];
+        for good in [
+            r"\\.\pipe\membus-v2",
+            r"\\.\pipe\LOCAL\membus-v2",
+            r"\\.\pipe\Local\membus-v2",
+        ] {
+            assert!(
+                parse_cli(&s(&["get", "doc1", "--pipe", good, "--contract-digest", &d])).is_ok(),
+                "--pipe must accept '{good}'"
+            );
+            assert!(
+                parse_cli(&s(&[
+                    "get",
+                    "doc1",
+                    "--endpoint",
+                    good,
+                    "--contract-digest",
+                    &d
+                ]))
+                .is_ok(),
+                "--endpoint must accept '{good}'"
+            );
+        }
         for bad in bad_pipes {
             assert!(
                 parse_cli(&s(&["get", "doc1", "--pipe", bad, "--contract-digest", &d])).is_err(),

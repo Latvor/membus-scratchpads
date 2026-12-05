@@ -8,11 +8,15 @@
 //!    other-root and untracked scratchpads are never removed.
 //! 3. Fail-closed: a non-regular payload stops the collection before any removal.
 //! 4. CLI: exactly one explicit mode, and the receipt is printed and replayable.
+//! 5. Lock contention: a run whose lock stays held is reported and left untouched, and it
+//!    never stops the collection of the other runs.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use membus::{
     Ack, Client, Endpoint, ExpectedVersion, MembusServer, RocksDbStorage, ScanOptions,
@@ -22,6 +26,7 @@ use membus::{
 use membus_scratchpads::{
     digest,
     disk_telemetry::ClassTotals,
+    reclaim_audit::ReclaimAudit,
     run_artifacts::{ArtifactRun, RunPolicy},
     scratch_gc::{
         FreeSpaceProbe, GcItem, GcMode, GcOutcome, GcPolicy, GcReceipt, ScratchGc, VolumeSpace,
@@ -149,11 +154,29 @@ fn modelled_volume(root: &Path) -> FreeSpaceProbe {
     })
 }
 
-fn run_dir(root: &Path, run: &str) -> PathBuf {
-    root.join(digest(
-        &serde_json::to_vec(&(DEFAULT_NAMESPACE, run)).unwrap(),
-    ))
+fn run_hash(run: &str) -> String {
+    digest(&serde_json::to_vec(&(DEFAULT_NAMESPACE, run)).unwrap())
 }
+
+fn run_dir(root: &Path, run: &str) -> PathBuf {
+    root.join(run_hash(run))
+}
+
+/// Take a run's lock the way a stalled publisher would hold it. Dropping the file releases it.
+fn hold_run_lock(root: &Path, run: &str) -> File {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(run_dir(root, run).join(".lock"))
+        .expect("open run lock");
+    lock.try_lock().expect("run lock is free");
+    lock
+}
+
+/// Short enough to keep the tests fast, long enough to show the wait is bounded, not skipped.
+const LOCK_WAIT: Duration = Duration::from_millis(200);
+/// Far beyond any bounded wait: reaching it means a held lock stalled the collection.
+const STALL_LIMIT: Duration = Duration::from_secs(60);
 
 fn payload(root: &Path, run: &str, id: &str) -> PathBuf {
     run_dir(root, run).join(digest(id.as_bytes()))
@@ -620,4 +643,231 @@ async fn gc_cli_requires_one_explicit_mode_and_prints_a_replayable_receipt() {
     let replay = invoke(&["--execute", "--op-id", "cli-1", "--target-free-bytes", &max]);
     assert_eq!(replay.stdout, executed.stdout);
     assert_eq!(run.usage().await.unwrap().charged_bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_run_lock_never_stalls_the_survey_of_sibling_runs_or_loses_the_held_run() {
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let inputs = TempDir::new().unwrap();
+    let names = ["busy", "s1", "s2", "s3", "s4"];
+    let mut runs = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let run = env.open(root.path(), name, OWNER, 0).await;
+        put_consumed(
+            &run,
+            inputs.path(),
+            &format!("{name}-p"),
+            &vec![n as u8 + 1; 10 + n],
+        )
+        .await;
+        runs.push(run);
+    }
+    let held_hash = run_hash("busy");
+    let held_file = payload(root.path(), "busy", "busy-p");
+    let held_charged = runs[0].usage().await.unwrap().charged_bytes;
+    // Runs are surveyed in hash order. The held run has siblings on both sides of it, so
+    // the survey must get past it to reach the later ones.
+    assert!(
+        names[1..].iter().any(|name| run_hash(name) > held_hash)
+            && names[1..].iter().any(|name| run_hash(name) < held_hash),
+        "fixture needs siblings surveyed before and after the held run"
+    );
+    let gc = env.gc(root.path()).await.with_lock_wait(LOCK_WAIT);
+    let everything = GcPolicy {
+        target_free_bytes: u64::MAX,
+        idle_after_ms: u64::MAX,
+    };
+
+    let source = inputs.path().join("late-source");
+    fs::write(&source, [9u8; 3]).unwrap();
+    let writer_run = ArtifactRun::new(
+        env.client().await,
+        DEFAULT_NAMESPACE,
+        root.path(),
+        "busy",
+        OWNER,
+    )
+    .unwrap();
+    let lock = hold_run_lock(root.path(), "busy");
+    // A writer that needs the same lock keeps waiting; only the collector's wait is bounded.
+    let writer = tokio::spawn(async move {
+        writer_run
+            .publish("late", File::open(&source).unwrap())
+            .await
+    });
+
+    let dry = tokio::time::timeout(STALL_LIMIT, gc.dry_run(everything))
+        .await
+        .expect("a held run lock stalled the dry run")
+        .unwrap();
+    assert_eq!(dry.contended_runs, [held_hash.as_str()]);
+    assert_eq!(dry.runs_scanned, 5);
+    assert_eq!(dry.runs.unleased, 4, "every sibling was classified");
+    let mut offered: Vec<_> = dry.items.iter().map(|i| i.id.as_str()).collect();
+    offered.sort();
+    assert_eq!(offered, ["s1-p", "s2-p", "s3-p", "s4-p"]);
+    assert!(dry.items.iter().all(|i| i.run != held_hash));
+    assert_eq!(dry.skipped.contended, ClassTotals::default());
+
+    let audit = ReclaimAudit::new(env.client().await, DEFAULT_NAMESPACE, root.path(), OWNER)
+        .unwrap()
+        .with_probe(modelled_volume(root.path()))
+        .with_lock_wait(LOCK_WAIT);
+    let report = tokio::time::timeout(STALL_LIMIT, audit.dry_run(everything))
+        .await
+        .expect("a held run lock stalled the audit")
+        .unwrap();
+    assert!(!report.verified);
+    let refused: Vec<_> = report
+        .verification
+        .checks
+        .iter()
+        .filter(|check| !check.holds)
+        .map(|check| check.name.as_str())
+        .collect();
+    assert!(refused.contains(&"no_run_lock_contended"), "{refused:?}");
+
+    let executed = tokio::time::timeout(STALL_LIMIT, gc.execute("contended", everything))
+        .await
+        .expect("a held run lock stalled the execution")
+        .unwrap();
+    assert_eq!(executed.outcome, GcOutcome::TargetUnreachable);
+    assert_eq!(executed.error, None);
+    assert_eq!(executed.contended_runs, [held_hash.as_str()]);
+    assert_eq!(executed.files_removed, 4);
+    for name in &names[1..] {
+        assert!(
+            !payload(root.path(), name, &format!("{name}-p")).exists(),
+            "{name}"
+        );
+    }
+    assert_eq!(fs::read(&held_file).unwrap(), vec![1u8; 10]);
+    assert!(
+        !writer.is_finished(),
+        "the writer cannot finish while the lock is held"
+    );
+    // The receipt naming the contended run is durable: a replay returns it unchanged.
+    let replay = gc.execute("contended", everything).await.unwrap();
+    assert_eq!(replay, executed);
+
+    // Contrasting case: once the holder releases, the waiting writer completes and the next
+    // collection reclaims the held run's expired payload, keeping the new one.
+    drop(lock);
+    tokio::time::timeout(STALL_LIMIT, writer)
+        .await
+        .expect("the writer never took the released lock")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runs[0].usage().await.unwrap().charged_bytes,
+        held_charged + 3
+    );
+    let released = gc.execute("released", everything).await.unwrap();
+    assert!(released.contended_runs.is_empty());
+    assert_eq!(
+        released
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["busy-p"]
+    );
+    assert!(!held_file.exists());
+    assert_eq!(
+        fs::read(payload(root.path(), "busy", "late")).unwrap(),
+        [9u8; 3]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_lock_taken_after_selection_leaves_that_payload_and_removes_the_rest() {
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let inputs = TempDir::new().unwrap();
+    let first = env.open(root.path(), "first", OWNER, 0).await;
+    let second = env.open(root.path(), "second", OWNER, 0).await;
+    put_consumed(&first, inputs.path(), "f", &[1; 12]).await;
+    put_consumed(&second, inputs.path(), "s", &[2; 21]).await;
+    let second_hash = run_hash("second");
+    let second_charged = second.usage().await.unwrap().charged_bytes;
+
+    // Ordered schedule: the competing holder takes the second run's lock immediately before
+    // the execution's lock-held re-check of that run, and keeps it.
+    let held: Arc<Mutex<Option<File>>> = Arc::default();
+    let order: Arc<Mutex<Vec<String>>> = Arc::default();
+    let armed = Arc::new(AtomicBool::new(true));
+    let observer = {
+        let (held, order, armed) = (held.clone(), order.clone(), armed.clone());
+        let (root, second_hash) = (root.path().to_path_buf(), second_hash.clone());
+        Arc::new(move |item: &GcItem| {
+            order.lock().unwrap().push(item.id.clone());
+            if item.run == second_hash && armed.swap(false, Ordering::SeqCst) {
+                *held.lock().unwrap() = Some(hold_run_lock(&root, "second"));
+            }
+        })
+    };
+    let gc = env
+        .gc(root.path())
+        .await
+        .with_lock_wait(LOCK_WAIT)
+        .with_removal_observer(observer);
+    let everything = GcPolicy {
+        target_free_bytes: u64::MAX,
+        idle_after_ms: u64::MAX,
+    };
+    let receipt = tokio::time::timeout(STALL_LIMIT, gc.execute("late-holder", everything))
+        .await
+        .expect("a run lock taken after selection stalled the execution")
+        .unwrap();
+
+    let mut reached = order.lock().unwrap().clone();
+    reached.sort();
+    assert_eq!(
+        reached,
+        ["f", "s"],
+        "both selected payloads reached removal"
+    );
+    assert_eq!(receipt.error, None);
+    assert_eq!(receipt.contended_runs, [second_hash.as_str()]);
+    assert_eq!(
+        receipt.skipped.contended,
+        ClassTotals {
+            count: 1,
+            bytes: 21
+        }
+    );
+    assert_eq!(receipt.skipped.changed, ClassTotals::default());
+    assert_eq!(
+        receipt
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["f"]
+    );
+    assert_eq!((receipt.files_removed, receipt.bytes_reclaimed), (1, 12));
+    assert!(!payload(root.path(), "first", "f").exists());
+    assert_eq!(
+        fs::read(payload(root.path(), "second", "s")).unwrap(),
+        [2u8; 21]
+    );
+    assert!(
+        held.lock().unwrap().is_some(),
+        "the competing holder still has the lock"
+    );
+    // The contended payload is still accounted to its run, so a later collection retries it.
+    held.lock().unwrap().take();
+    assert_eq!(second.usage().await.unwrap().charged_bytes, second_charged);
+    let retried = gc.execute("after-release", everything).await.unwrap();
+    assert!(retried.contended_runs.is_empty());
+    assert_eq!(
+        retried
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["s"]
+    );
+    assert!(!payload(root.path(), "second", "s").exists());
 }

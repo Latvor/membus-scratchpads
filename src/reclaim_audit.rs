@@ -23,6 +23,10 @@
 //! 6. each session in `L` has the same footprint digest before and after: its holder record,
 //!    its leased runs' records, leases and file contents, and the scratchpad documents it pins.
 //!
+//! A dry run that could not take a run lock within its wait lists that run as contended. The
+//! verifier has no model of what the run would have contributed, so the audit fails; run it
+//! again once the holder releases the lock.
+//!
 //! Eligibility only grows with time for a fixed state, and the receipt records the one clock
 //! reading the collector classified with, so the verifier evaluates at exactly that instant.
 //!
@@ -35,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use membus::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -236,6 +240,14 @@ impl ReclaimAudit {
     pub fn with_probe(self, probe: FreeSpaceProbe) -> Self {
         Self {
             gc: self.gc.with_probe(probe),
+            ..self
+        }
+    }
+
+    /// Bound the dry run's wait for each run lock. See [`ScratchGc::with_lock_wait`].
+    pub fn with_lock_wait(self, wait: Duration) -> Self {
+        Self {
+            gc: self.gc.with_lock_wait(wait),
             ..self
         }
     }
@@ -1091,6 +1103,12 @@ pub fn verify(before: &Capture, after: &Capture, receipt: &GcReceipt) -> Result<
             "{} <= {now} <= {}",
             receipt.started_at_ms, receipt.finished_at_ms
         ),
+    );
+    // The verifier cannot model a run the collector could not lock, so it refuses the audit.
+    checks.add(
+        "no_run_lock_contended",
+        receipt.contended_runs.is_empty(),
+        format!("{} runs contended", receipt.contended_runs.len()),
     );
     let records_changed = changed_keys(&before.records, &after.records);
     checks.add(

@@ -29,6 +29,8 @@ use crate::v2_resident::ScratchpadsV2;
 use crate::{digest, identifier, json, Capacity, Error, Holder, Result, Token};
 
 const LOCK_FILE: &str = ".lock";
+/// Pause between attempts to take a contended run lock.
+const LOCK_RETRY: Duration = Duration::from_millis(10);
 /// Key prefix of every run record in a namespace. The suffix is the run hash.
 pub(crate) const RUN_PREFIX: &str = "artifact-run/v1/";
 /// Key prefix of run leases. The suffix is the run hash, then the session token digest.
@@ -111,6 +113,8 @@ pub(crate) enum Reclaimed {
     Removed { file_bytes: Option<u64> },
     /// The run or record no longer carries the surveyed evidence, so nothing was touched.
     Changed,
+    /// Another holder kept the run lock for the whole wait, so nothing was touched.
+    Contended,
 }
 
 /// Lease-derived state of a run, read under its lock.
@@ -776,9 +780,17 @@ impl ArtifactRun {
 
     /// Classify the run and every artifact under the run lock, and measure each candidate
     /// payload file. Writes no record and unlinks nothing. A run leased by a live session
-    /// yields no candidate. A non-regular payload entry fails closed.
-    pub(crate) async fn survey(&self, idle_after_ms: u64, now: u64) -> Result<RunSurvey> {
-        let lock = self.lock(false).await?;
+    /// yields no candidate. A non-regular payload entry fails closed. Returns `None`, having
+    /// read nothing, when another holder keeps the run lock for all of `lock_wait`.
+    pub(crate) async fn survey(
+        &self,
+        idle_after_ms: u64,
+        now: u64,
+        lock_wait: Duration,
+    ) -> Result<Option<RunSurvey>> {
+        let Some(lock) = self.lock_within(lock_wait).await? else {
+            return Ok(None);
+        };
         let (_, run) = self.run().await?;
         let leases = self.leases().await?;
         let state = self.lease_state(&leases).await?;
@@ -881,14 +893,21 @@ impl ArtifactRun {
         survey
             .candidates
             .retain(|c| c.logical_bytes != 0 || c.file_bytes.is_some());
-        Ok(survey)
+        Ok(Some(survey))
     }
 
     /// Remove one surveyed payload only if, under the run lock, no live session leases the
     /// run and the record still carries the surveyed evidence and logical size. Anything else
     /// is left untouched. Leases are taken under the same lock, so the check cannot race one.
-    pub(crate) async fn reclaim(&self, payload: &ReclaimablePayload) -> Result<Reclaimed> {
-        let _lock = self.lock(false).await?;
+    /// A lock another holder keeps for all of `lock_wait` also leaves the payload untouched.
+    pub(crate) async fn reclaim(
+        &self,
+        payload: &ReclaimablePayload,
+        lock_wait: Duration,
+    ) -> Result<Reclaimed> {
+        let Some(_lock) = self.lock_within(lock_wait).await? else {
+            return Ok(Reclaimed::Contended);
+        };
         let (run_version, mut run) = self.run().await?;
         let state = self.lease_state(&self.leases().await?).await?;
         if matches!(state, Leases::Live) {
@@ -1137,7 +1156,33 @@ impl ArtifactRun {
         }
     }
 
+    /// Take the run lock, waiting as long as another holder keeps it.
     async fn lock(&self, init: bool) -> Result<File> {
+        let lock = self.open_lock(init)?;
+        while !try_lock(&lock)? {
+            tokio::time::sleep(LOCK_RETRY).await;
+        }
+        Ok(lock)
+    }
+
+    /// Take the run lock of an existing run, waiting at most `wait`. `None` means another
+    /// holder kept the lock for the whole wait, so the caller must leave the run untouched.
+    async fn lock_within(&self, wait: Duration) -> Result<Option<File>> {
+        let lock = self.open_lock(false)?;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if try_lock(&lock)? {
+                return Ok(Some(lock));
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            tokio::time::sleep(LOCK_RETRY.min(left)).await;
+        }
+    }
+
+    fn open_lock(&self, init: bool) -> Result<File> {
         if init {
             match fs::create_dir(&self.directory) {
                 Ok(()) => {}
@@ -1152,22 +1197,22 @@ impl ArtifactRun {
             Err(err) if init && err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(io_error(err)),
         }
-        let lock = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(init)
             .truncate(false)
             .open(path)
-            .map_err(io_error)?;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => return Ok(lock),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await
-                }
-                Err(std::fs::TryLockError::Error(err)) => return Err(io_error(err)),
-            }
-        }
+            .map_err(io_error)
+    }
+}
+
+/// Try the exclusive lock once. `false` means another holder has it.
+fn try_lock(lock: &File) -> Result<bool> {
+    match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(err)) => Err(io_error(err)),
     }
 }
 

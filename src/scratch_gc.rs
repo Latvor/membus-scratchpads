@@ -24,10 +24,15 @@
 //! changes nothing. An execution re-checks every selected payload under its run lock,
 //! removes it, stops at the first error, and stores a structured reclamation receipt in
 //! Membus under its operation ID.
+//!
+//! The collector waits a bounded time for each run lock. A run whose lock another holder
+//! keeps for the whole wait is listed in the receipt as contended and left untouched, and
+//! the collection continues with the other runs. A later collection classifies it again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use membus::{Ack, Client, ExpectedVersion};
 use serde::{Deserialize, Serialize};
@@ -47,6 +52,9 @@ pub const GC_RECEIPT_FORMAT: u32 = 3;
 
 /// Key prefix of stored reclamation receipts.
 pub const GC_RECEIPT_PREFIX: &str = "scratch-gc/v1/";
+
+/// Default bound on the wait for one run lock before the run is reported as contended.
+pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 const BYTES_PER_GB: u64 = 1_000_000_000;
 
@@ -233,6 +241,10 @@ pub struct GcSkips {
     pub beyond_target: ClassTotals,
     /// Selected payloads whose run or record changed before the lock-held re-check.
     pub changed: ClassTotals,
+    /// Selected payloads left in place because another holder kept their run lock for the
+    /// whole lock wait at removal.
+    #[serde(default)]
+    pub contended: ClassTotals,
     /// Runs in this scratch root that belong to another owner. They are never opened.
     pub foreign_runs: u64,
 }
@@ -256,6 +268,11 @@ pub struct GcReceipt {
     pub runs_scanned: u64,
     #[serde(default)]
     pub runs: RunCounts,
+    /// Hashes of runs whose lock another holder kept for the whole lock wait, in the order
+    /// they were met. Nothing in them was classified, selected or removed, and their leases
+    /// are not counted in `sessions`. A run met again at removal is listed once.
+    #[serde(default)]
+    pub contended_runs: Vec<String>,
     #[serde(default)]
     pub sessions: SessionCounts,
     /// Active, idle and unknown sessions: their leased runs are never touched.
@@ -372,6 +389,7 @@ pub struct ScratchGc {
     probe: FreeSpaceProbe,
     observer: Option<RemovalObserver>,
     volume_guarded: bool,
+    lock_wait: Duration,
 }
 
 impl ScratchGc {
@@ -387,7 +405,15 @@ impl ScratchGc {
             probe: volume_probe(),
             observer: None,
             volume_guarded: false,
+            lock_wait: DEFAULT_LOCK_WAIT,
         })
+    }
+
+    /// Bound the wait for each run lock. A run whose lock stays held for the whole wait is
+    /// reported as contended and left untouched.
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     /// Replace the volume probe, for example to model a volume in tests.
@@ -491,6 +517,7 @@ impl ScratchGc {
             error: None,
             runs_scanned: 0,
             runs: RunCounts::default(),
+            contended_runs: Vec::new(),
             sessions: SessionCounts::default(),
             protected_live_sessions: 0,
             pre_available_bytes: 0,
@@ -560,13 +587,24 @@ impl ScratchGc {
                     if let Some(observer) = &self.observer {
                         observer(&candidate.item(candidate.payload.file_bytes));
                     }
-                    match self.run(&candidate.run).reclaim(&candidate.payload).await? {
+                    let run = self.run(&candidate.run);
+                    match run.reclaim(&candidate.payload, self.lock_wait).await? {
                         Reclaimed::Removed { file_bytes } => file_bytes,
                         Reclaimed::Changed => {
                             receipt
                                 .skipped
                                 .changed
                                 .add(candidate.payload.logical_bytes)?;
+                            continue;
+                        }
+                        Reclaimed::Contended => {
+                            receipt
+                                .skipped
+                                .contended
+                                .add(candidate.payload.logical_bytes)?;
+                            if !receipt.contended_runs.contains(&candidate.run) {
+                                receipt.contended_runs.push(candidate.run);
+                            }
                             continue;
                         }
                     }
@@ -612,7 +650,12 @@ impl ScratchGc {
                 continue;
             }
             receipt.runs_scanned += 1;
-            let survey = self.run(&run_hash).survey(idle_after_ms, now).await?;
+            let run = self.run(&run_hash);
+            let Some(survey) = run.survey(idle_after_ms, now, self.lock_wait).await? else {
+                // A held lock never stops the survey of the other runs.
+                receipt.contended_runs.push(run_hash);
+                continue;
+            };
             let counter = match survey.standing {
                 RunStanding::Unleased => &mut receipt.runs.unleased,
                 RunStanding::LiveSession => &mut receipt.runs.live_session,
@@ -913,6 +956,7 @@ mod tests {
             error: None,
             runs_scanned: 0,
             runs: RunCounts::default(),
+            contended_runs: Vec::new(),
             sessions: SessionCounts::default(),
             protected_live_sessions: 0,
             pre_available_bytes: 0,

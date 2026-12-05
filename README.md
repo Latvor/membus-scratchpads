@@ -96,11 +96,20 @@ root is on the same volume (drive or share on Windows, device elsewhere) as `PAT
 Execution re-checks each payload under its run lock, removes it and stops at the first
 error.
 
+The collector waits at most five seconds for each run lock (`ScratchGc::with_lock_wait`
+changes the bound). A run whose lock another holder keeps for the whole wait is never
+classified, selected or removed. Its hash is listed in `contended_runs` and the survey
+moves on to the other runs. A payload whose run lock stays held at removal is left in
+place and counted in `skipped.contended`. A later collection classifies the run again. A
+reclamation audit whose dry run lists a contended run fails its `no_run_lock_contended`
+check.
+
 The JSON report has a fixed field order. It gives run counts by standing, the owner's
 sessions (`active`, `idle`, `closed`, `unknown`) and `protected_live_sessions`. It gives
 `reclaimable` and `selected` totals per category in exact bytes and exact decimal GB
 strings, files removed, bytes reclaimed, budget released, skipped counts per class
-(including `live_session`) and pre- and post-collection free space. It reports the free-
+(including `live_session` and `contended`), the contended runs and pre- and
+post-collection free space. It reports the free-
 space change both as projected from the reclaimed bytes and as measured on the volume.
 Execution receipts are stored in Membus under `scratch-gc/v1/`. A replay of the same
 operation ID returns the stored receipt.

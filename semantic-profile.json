@@ -38,7 +38,8 @@
         "src/v2_resident.rs",
         "src/run_artifacts.rs",
         "src/disk_telemetry.rs",
-        "src/scratch_gc.rs"
+        "src/scratch_gc.rs",
+        "src/watermark_policy.rs"
       ]
     },
     {

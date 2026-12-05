@@ -13,10 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::v2_resident::{DocumentV2, ScratchpadsV2, MAX_NEIGHBOR_LIMIT};
+use crate::watermark_policy::WatermarkPolicy;
 use crate::{Error, Holder, Result};
-
-/// Free-space floor below which the watermark warns: 700 GB (decimal, 700 * 10^9 bytes).
-pub const DEFAULT_WARN_FREE_BYTES: u64 = 700_000_000_000;
 
 /// Time without a write after which an unfinished scratchpad is reported as idle (1 hour).
 pub const DEFAULT_IDLE_AFTER_MS: u64 = 60 * 60 * 1000;
@@ -115,6 +113,12 @@ impl WatermarkAdvisory {
             level,
         }
     }
+}
+
+/// Read the free space of the volume containing `path` and compare it with the alert
+/// threshold that `policy` sets for that volume.
+pub fn policy_watermark(path: &Path, policy: &WatermarkPolicy) -> Result<WatermarkAdvisory> {
+    watermark(path, policy.warn_below_bytes(path))
 }
 
 /// Read the free space of the volume containing `path` and compare it with the floor.
@@ -354,6 +358,7 @@ async fn held_doc_ids(core: &ScratchpadsV2, holder: &Holder) -> Result<Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watermark_policy::BUILT_IN_FREE_SPACE;
 
     #[test]
     fn unfinished_class_turns_idle_at_the_interval_and_never_completes() {
@@ -411,19 +416,10 @@ mod tests {
     #[test]
     fn watermark_warns_only_strictly_below_the_floor() {
         let path = Path::new("D:\\");
-        let at = WatermarkAdvisory::assess(
-            path,
-            DEFAULT_WARN_FREE_BYTES,
-            u64::MAX,
-            DEFAULT_WARN_FREE_BYTES,
-        );
+        let floor = BUILT_IN_FREE_SPACE.alert_below_bytes;
+        let at = WatermarkAdvisory::assess(path, floor, u64::MAX, floor);
         assert_eq!(at.level, WatermarkLevel::Ok);
-        let below = WatermarkAdvisory::assess(
-            path,
-            DEFAULT_WARN_FREE_BYTES - 1,
-            u64::MAX,
-            DEFAULT_WARN_FREE_BYTES,
-        );
+        let below = WatermarkAdvisory::assess(path, floor - 1, u64::MAX, floor);
         assert_eq!(below.level, WatermarkLevel::Warning);
         assert_eq!(below.warn_below_bytes, 700_000_000_000);
     }
@@ -440,6 +436,18 @@ mod tests {
             WatermarkLevel::Warning
         );
         assert!(watermark(&dir.path().join("absent"), 0).is_err());
+    }
+
+    #[test]
+    fn policy_watermark_uses_the_policy_alert_for_the_volume() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy = WatermarkPolicy::built_in();
+        let advisory = policy_watermark(dir.path(), &policy).unwrap();
+        assert_eq!(
+            advisory.warn_below_bytes,
+            BUILT_IN_FREE_SPACE.alert_below_bytes
+        );
+        assert!(policy_watermark(&dir.path().join("absent"), &policy).is_err());
     }
 
     #[test]

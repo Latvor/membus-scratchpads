@@ -6,6 +6,7 @@ pub mod reclaim_audit;
 pub mod run_artifacts;
 pub mod scratch_gc;
 pub mod v2_resident;
+pub mod watermark_policy;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};

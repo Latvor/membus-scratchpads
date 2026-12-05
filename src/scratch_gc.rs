@@ -37,14 +37,13 @@ use std::time::Duration;
 use membus::{Ack, Client, ExpectedVersion};
 use serde::{Deserialize, Serialize};
 
-use crate::disk_telemetry::{
-    watermark, ClassTotals, RetentionClass, DEFAULT_IDLE_AFTER_MS, DEFAULT_WARN_FREE_BYTES,
-};
+use crate::disk_telemetry::{watermark, ClassTotals, RetentionClass, DEFAULT_IDLE_AFTER_MS};
 use crate::run_artifacts::{
     bind_root, decode, map_membus_err, now_ms, run_binding, scan_all, ArtifactRun, ReclaimCategory,
     ReclaimablePayload, Reclaimed, RunStanding, RUN_PREFIX,
 };
 use crate::v2_resident::ScratchpadsV2;
+use crate::watermark_policy::BUILT_IN_FREE_SPACE;
 use crate::{digest, identifier, json, Capacity, Error, Result, Token};
 
 /// Receipt schema version.
@@ -93,7 +92,7 @@ pub struct GcPolicy {
 impl Default for GcPolicy {
     fn default() -> Self {
         Self {
-            target_free_bytes: DEFAULT_WARN_FREE_BYTES,
+            target_free_bytes: BUILT_IN_FREE_SPACE.alert_below_bytes,
             idle_after_ms: DEFAULT_IDLE_AFTER_MS,
         }
     }

@@ -1,25 +1,28 @@
 //! Local CLI. Reads only explicitly named input files and an explicit membus v2 endpoint.
 use membus_scratchpads::{
-    disk_telemetry::{
-        self, WatermarkAdvisory, WatermarkLevel, DEFAULT_IDLE_AFTER_MS, DEFAULT_WARN_FREE_BYTES,
-    },
+    disk_telemetry::{self, WatermarkAdvisory, WatermarkLevel, DEFAULT_IDLE_AFTER_MS},
     reclaim_audit::ReclaimAudit,
     run_artifacts::{ArtifactRun, RunPolicy},
     scratch_gc::{GcOutcome, GcPolicy, ScratchGc},
     v2_resident::{ScratchpadsV2, MAX_BODY_V2},
+    watermark_policy::WatermarkPolicy,
     *,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Options = BTreeMap<String, Vec<String>>;
 
 const HELP: &str = "scratch contract\nscratch get|status DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch held-by --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nExplicit owner-closure witness only: no TTL auto-expiry or automatic deletion of unsealed holds.
 scratch footprint|reclaim-plan --holder-session ID GENERATION | --holder-alias ID GENERATION [--idle-after-ms N] --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256
-scratch disk-watermark --path DIR [--warn-free-bytes N]
+scratch disk-watermark --path DIR [--warn-free-bytes N | --watermark-config FILE]
 Footprints and reclaim plans only read. Idle-unfinished scratchpads are retained and are never reclaim candidates.
-The watermark warns below 700000000000 available bytes by default and never deletes anything.";
+The watermark warns below the alert threshold of the volume holding the path and never deletes anything.
+Thresholds come from the storage-watermarks profile named by --watermark-config FILE or, without it,
+by the MEMBUS_STORAGE_WATERMARKS environment variable. A named profile that is unreadable or invalid
+fails the command. Only when neither is set does the built-in alert of 700000000000 bytes apply.
+--warn-free-bytes N (or --target-free-bytes N for gc and audit) overrides the profile.";
 
 const KNOWN_FLAGS: &[&str] = &[
     "pipe",
@@ -48,6 +51,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "consumption-ref",
     "idle-after-ms",
     "warn-free-bytes",
+    "watermark-config",
     "path",
     "dry-run",
     "execute",
@@ -60,18 +64,18 @@ scratch artifact usage|reap RUN [artifact flags]
 scratch artifact put RUN ARTIFACT --artifact-file FILE [artifact flags]
 scratch artifact get RUN ARTIFACT [artifact flags]
 scratch artifact consume RUN ARTIFACT --consumption-ref REF [artifact flags]
-scratch artifact footprint RUN [--idle-after-ms N] [--warn-free-bytes N] [artifact flags]
-scratch artifact reclaim-plan RUN [--warn-free-bytes N] [artifact flags]
+scratch artifact footprint RUN [--idle-after-ms N] [--warn-free-bytes N | --watermark-config FILE] [artifact flags]
+scratch artifact reclaim-plan RUN [--warn-free-bytes N | --watermark-config FILE] [artifact flags]
 scratch artifact lease RUN --session ID GENERATION [artifact flags]
-scratch artifact gc --dry-run | --execute --op-id ID [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
-scratch artifact audit --dry-run [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
+scratch artifact gc --dry-run | --execute --op-id ID [--target-free-bytes N | --watermark-config FILE] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
+scratch artifact audit --dry-run [--target-free-bytes N | --watermark-config FILE] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
 Artifact flags require --scratch-root DIR --caller CLAIM --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256.
 Use a private scratch root and one resident for that root. Put reserves logical payload bytes before copying.
 Get writes verified bytes to stdout. A successful consumer explicitly acknowledges with consume.
 Schedule reap for each run to unlink expired files and recover interrupted writes.
 Lease binds a run to an open session the caller registered; only that session's explicit closure ends it.
 GC covers every run the caller owns in the scratch root and requires exactly one of --dry-run or --execute.
-It removes, oldest first, until the volume reaches --target-free-bytes (default 700000000000), only
+It removes, oldest first, until the volume reaches --target-free-bytes (default: the profile alert), only
 consumed payloads past their retention deadline and payloads of orphaned runs, whose every leased
 session is explicitly closed with no write since and whose retention has passed since that closure.
 A run leased by any open session, active or idle, is never touched. Unconsumed payloads of other
@@ -122,7 +126,7 @@ enum Command {
     },
     DiskWatermark {
         path: PathBuf,
-        warn_below_bytes: u64,
+        warn_below: Floor,
     },
     Gc {
         endpoint: membus::Endpoint,
@@ -130,16 +134,56 @@ enum Command {
         caller: String,
         /// `None` is a dry run.
         op_id: Option<String>,
-        policy: GcPolicy,
+        target: Floor,
+        idle_after_ms: u64,
         require_volume: Option<PathBuf>,
     },
     Audit {
         endpoint: membus::Endpoint,
         root: PathBuf,
         caller: String,
-        policy: GcPolicy,
+        target: Floor,
+        idle_after_ms: u64,
         require_volume: Option<PathBuf>,
     },
+}
+
+/// Where a free-space floor comes from. A profile is read only when the command runs.
+enum Floor {
+    /// An explicit byte count from the command line.
+    Bytes(u64),
+    /// The alert threshold of the storage-watermarks profile for the measured volume: the
+    /// named file, else the environment's profile, else the built-in thresholds.
+    Profile(Option<PathBuf>),
+}
+
+impl Floor {
+    /// A byte-count flag and an explicit profile are mutually exclusive.
+    fn parse(options: &Options, bytes_flag: &str) -> std::result::Result<Self, String> {
+        let config = options
+            .contains_key("watermark-config")
+            .then(|| flag(options, "watermark-config").map(PathBuf::from))
+            .transpose()?;
+        match (options.contains_key(bytes_flag), config) {
+            (true, Some(_)) => Err(format!(
+                "--{bytes_flag} and --watermark-config are mutually exclusive"
+            )),
+            (true, None) => number(options, bytes_flag).map(Floor::Bytes),
+            (false, config) => Ok(Floor::Profile(config)),
+        }
+    }
+
+    /// Bytes for the volume holding `path`. A named profile that cannot be used is an error.
+    fn resolve(&self, path: &Path) -> Result<u64> {
+        match self {
+            Floor::Bytes(bytes) => Ok(*bytes),
+            Floor::Profile(config) => {
+                let policy = WatermarkPolicy::from_environment(config.as_deref())
+                    .map_err(|err| Error::Invalid(format!("storage watermarks: {err}")))?;
+                Ok(policy.warn_below_bytes(path))
+            }
+        }
+    }
 }
 
 enum ArtifactOperation {
@@ -152,10 +196,10 @@ enum ArtifactOperation {
     Reap,
     Footprint {
         idle_after_ms: u64,
-        warn_below_bytes: u64,
+        warn_below: Floor,
     },
     ReclaimPlan {
-        warn_below_bytes: u64,
+        warn_below: Floor,
     },
 }
 
@@ -276,9 +320,8 @@ fn flag_arity(name: &str) -> Option<usize> {
         | "growth-bytes" | "closure-bytes" | "new-keys" | "id" | "text-file"
         | "registration-ref" | "closure-ref" | "scratch-root" | "disk-budget-bytes"
         | "artifact-limit" | "retention-ms" | "artifact-file" | "consumption-ref"
-        | "idle-after-ms" | "warn-free-bytes" | "path" | "target-free-bytes" | "require-volume" => {
-            Some(1)
-        }
+        | "idle-after-ms" | "warn-free-bytes" | "watermark-config" | "path"
+        | "target-free-bytes" | "require-volume" => Some(1),
         "dry-run" | "execute" => Some(0),
         "holder-session" | "holder-alias" | "session" | "alias" => Some(2),
         "bound-session" => None,
@@ -553,8 +596,8 @@ fn parse_artifact(
         "get" => (4, &[]),
         "consume" => (4, &["consumption-ref"]),
         "lease" => (3, &["session"]),
-        "footprint" => (3, &["idle-after-ms", "warn-free-bytes"]),
-        "reclaim-plan" => (3, &["warn-free-bytes"]),
+        "footprint" => (3, &["idle-after-ms", "warn-free-bytes", "watermark-config"]),
+        "reclaim-plan" => (3, &["warn-free-bytes", "watermark-config"]),
         _ => return Err(format!("unknown artifact operation: {verb}")),
     };
     check_positionals(positional, count)?;
@@ -587,10 +630,10 @@ fn parse_artifact(
         "lease" => ArtifactOperation::Lease(token(values(options, "session")?)?),
         "footprint" => ArtifactOperation::Footprint {
             idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
-            warn_below_bytes: number_or(options, "warn-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+            warn_below: Floor::parse(options, "warn-free-bytes")?,
         },
         "reclaim-plan" => ArtifactOperation::ReclaimPlan {
-            warn_below_bytes: number_or(options, "warn-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+            warn_below: Floor::parse(options, "warn-free-bytes")?,
         },
         _ => unreachable!("artifact operation already validated"),
     };
@@ -622,6 +665,7 @@ fn parse_gc(
             "execute",
             "op-id",
             "target-free-bytes",
+            "watermark-config",
             "idle-after-ms",
             "require-volume",
         ],
@@ -642,7 +686,8 @@ fn parse_gc(
         root: flag(options, "scratch-root")?.into(),
         caller: flag(options, "caller")?.into(),
         op_id,
-        policy: gc_policy(options)?,
+        target: Floor::parse(options, "target-free-bytes")?,
+        idle_after_ms: idle_after_ms(options)?,
         require_volume: require_volume(options)?,
     })
 }
@@ -664,6 +709,7 @@ fn parse_audit(
             "caller",
             "dry-run",
             "target-free-bytes",
+            "watermark-config",
             "idle-after-ms",
             "require-volume",
         ],
@@ -675,15 +721,27 @@ fn parse_audit(
         endpoint,
         root: flag(options, "scratch-root")?.into(),
         caller: flag(options, "caller")?.into(),
-        policy: gc_policy(options)?,
+        target: Floor::parse(options, "target-free-bytes")?,
+        idle_after_ms: idle_after_ms(options)?,
         require_volume: require_volume(options)?,
     })
 }
 
-fn gc_policy(options: &Options) -> std::result::Result<GcPolicy, String> {
+fn idle_after_ms(options: &Options) -> std::result::Result<u64, String> {
+    number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)
+}
+
+/// The collection policy for a scratch root, with its target read from the floor's source.
+fn gc_policy(
+    root: &Path,
+    target: &Floor,
+    idle_after_ms: u64,
+) -> std::result::Result<GcPolicy, CliError> {
     Ok(GcPolicy {
-        target_free_bytes: number_or(options, "target-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
-        idle_after_ms: number_or(options, "idle-after-ms", DEFAULT_IDLE_AFTER_MS)?,
+        target_free_bytes: target
+            .resolve(root)
+            .map_err(|e| CliError::Runtime(e.to_string()))?,
+        idle_after_ms,
     })
 }
 
@@ -800,10 +858,10 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
     if verb == "disk-watermark" {
         // A local volume reading needs no resident and no contract.
         check_positionals(&positional, 1)?;
-        check_allowed_flags(&options, &["path", "warn-free-bytes"])?;
+        check_allowed_flags(&options, &["path", "warn-free-bytes", "watermark-config"])?;
         return Ok(Command::DiskWatermark {
             path: flag(&options, "path")?.into(),
-            warn_below_bytes: number_or(&options, "warn-free-bytes", DEFAULT_WARN_FREE_BYTES)?,
+            warn_below: Floor::parse(&options, "warn-free-bytes")?,
         });
     }
     let selected = flag(&options, "contract-digest")?.to_string();
@@ -908,14 +966,15 @@ async fn run_artifact(
         }
         ArtifactOperation::Footprint {
             idle_after_ms,
-            warn_below_bytes,
+            warn_below,
         } => {
+            let warn_below_bytes = warn_below.resolve(&root)?;
             let telemetry = artifacts.footprint(idle_after_ms, warn_below_bytes).await?;
             advise(&telemetry.watermark);
             serde_json::to_string(&telemetry)
         }
-        ArtifactOperation::ReclaimPlan { warn_below_bytes } => {
-            let plan = artifacts.reclaim_plan(warn_below_bytes).await?;
+        ArtifactOperation::ReclaimPlan { warn_below } => {
+            let plan = artifacts.reclaim_plan(warn_below.resolve(&root)?).await?;
             plan.watermark.iter().for_each(advise);
             serde_json::to_string(&plan)
         }
@@ -1043,11 +1102,10 @@ fn run() -> std::result::Result<(), CliError> {
         Command::ReclaimPlan { endpoint, holder } => read_resident(endpoint, async |core| {
             disk_telemetry::session_reclaim_plan(core, &holder).await
         }),
-        Command::DiskWatermark {
-            path,
-            warn_below_bytes,
-        } => {
-            let advisory = disk_telemetry::watermark(&path, warn_below_bytes)
+        Command::DiskWatermark { path, warn_below } => {
+            let advisory = warn_below
+                .resolve(&path)
+                .and_then(|warn_below_bytes| disk_telemetry::watermark(&path, warn_below_bytes))
                 .map_err(|e| CliError::Runtime(e.to_string()))?;
             advise(&advisory);
             let output =
@@ -1060,31 +1118,39 @@ fn run() -> std::result::Result<(), CliError> {
             root,
             caller,
             op_id,
-            policy,
+            target,
+            idle_after_ms,
             require_volume,
-        } => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| CliError::Runtime(e.to_string()))?
-            .block_on(run_gc(
-                endpoint,
-                root,
-                caller,
-                op_id,
-                policy,
-                require_volume,
-            )),
+        } => {
+            let policy = gc_policy(&root, &target, idle_after_ms)?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .block_on(run_gc(
+                    endpoint,
+                    root,
+                    caller,
+                    op_id,
+                    policy,
+                    require_volume,
+                ))
+        }
         Command::Audit {
             endpoint,
             root,
             caller,
-            policy,
+            target,
+            idle_after_ms,
             require_volume,
-        } => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| CliError::Runtime(e.to_string()))?
-            .block_on(run_audit(endpoint, root, caller, policy, require_volume)),
+        } => {
+            let policy = gc_policy(&root, &target, idle_after_ms)?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| CliError::Runtime(e.to_string()))?
+                .block_on(run_audit(endpoint, root, caller, policy, require_volume))
+        }
         Command::Artifact {
             endpoint,
             root,
@@ -1123,6 +1189,80 @@ mod cli_tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn free_space_floors_come_from_one_explicit_source() {
+        let d = contract_digest();
+        let artifact = |extra: &[&str]| {
+            let mut args = s(&[
+                "artifact",
+                "gc",
+                "--dry-run",
+                "--pipe",
+                r"\\.\pipe\never",
+                "--contract-digest",
+                &d,
+                "--scratch-root",
+                "root",
+                "--caller",
+                "c",
+            ]);
+            args.extend(s(extra));
+            parse_cli(&args)
+        };
+        match artifact(&["--watermark-config", "w.json"]) {
+            Ok(Command::Gc {
+                target: Floor::Profile(Some(path)),
+                ..
+            }) => assert_eq!(path, PathBuf::from("w.json")),
+            _ => panic!("gc should read its target from the named profile"),
+        }
+        assert!(matches!(
+            artifact(&[]),
+            Ok(Command::Gc {
+                target: Floor::Profile(None),
+                ..
+            })
+        ));
+        assert!(matches!(
+            artifact(&["--target-free-bytes", "5"]),
+            Ok(Command::Gc {
+                target: Floor::Bytes(5),
+                ..
+            })
+        ));
+        assert!(artifact(&["--target-free-bytes", "5", "--watermark-config", "w.json"]).is_err());
+        assert!(parse_cli(&s(&[
+            "disk-watermark",
+            "--path",
+            ".",
+            "--warn-free-bytes",
+            "1",
+            "--watermark-config",
+            "w.json",
+        ]))
+        .is_err());
+        assert!(matches!(
+            parse_cli(&s(&[
+                "disk-watermark",
+                "--path",
+                ".",
+                "--watermark-config",
+                "w.json"
+            ])),
+            Ok(Command::DiskWatermark {
+                warn_below: Floor::Profile(Some(_)),
+                ..
+            })
+        ));
+        // A configured profile is never read while parsing.
+        assert_eq!(Floor::Bytes(9).resolve(Path::new(".")).unwrap(), 9);
+        assert!(
+            Floor::Profile(Some(PathBuf::from("absent-watermarks.json")))
+                .resolve(Path::new("."))
+                .is_err()
+        );
     }
 
     #[test]

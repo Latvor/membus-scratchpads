@@ -21,8 +21,31 @@ session holder and per artifact run, labelled active, idle-unfinished or
 owner-completed. Idle-unfinished scratchpads stay retained and are never reclaim
 candidates. A reclaim plan is a dry run that lists only scratchpads with an explicit
 owner closure witness or consumption receipt; the explicit reconcile or reap does
-any release. The watermark advises when available space drops below 700 GB
-(700,000,000,000 bytes, adjustable with `--warn-free-bytes`) and deletes nothing.
+any release. The watermark advises when available space drops below the alert
+threshold of the volume holding the measured path, and deletes nothing.
+
+### Watermark thresholds
+
+Thresholds come from the platform's `oulipoly-membus-storage-watermarks/1` profile
+(`watermark_policy::StorageWatermarks`), so they change without a release here:
+
+- `--watermark-config FILE` names the profile explicitly; otherwise the
+  `MEMBUS_STORAGE_WATERMARKS` environment variable does.
+- A named profile must be readable and valid, or the command fails. The whole
+  profile is rejected for an unknown format, a release pin that is not this
+  repository, notice/alert/critical thresholds that do not strictly decrease,
+  inconsistent wear budgets, duplicate volumes, or a scratchpads volume that is
+  not listed. Fields this crate does not read are accepted.
+- A path is matched to a volume by drive letter. Paths on unlisted volumes, and
+  hosts without drive letters, use the scratchpads volume's thresholds.
+- Only when no profile is named do the built-in thresholds apply: notice below
+  1 TB, alert below 700 GB, critical below 400 GB (decimal bytes).
+- `--warn-free-bytes N` (and `--target-free-bytes N` for `gc` and `audit`) sets
+  an explicit floor instead and cannot be combined with `--watermark-config`.
+
+The warning floor of `disk-watermark` and `artifact footprint|reclaim-plan`, and
+the default free-space target of `artifact gc|audit`, are the volume's alert
+threshold.
 
 ## Watermark-Targeted Artifact GC
 
@@ -32,8 +55,8 @@ selection and changes no file and no record; `--execute --op-id ID` removes it.
 
 ```text
 scratch artifact lease RUN --session ID GENERATION [artifact flags]
-scratch artifact gc --dry-run [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
-scratch artifact gc --execute --op-id ID [--target-free-bytes N] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
+scratch artifact gc --dry-run [--target-free-bytes N | --watermark-config FILE] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
+scratch artifact gc --execute --op-id ID [--target-free-bytes N | --watermark-config FILE] [--idle-after-ms N] [--require-volume PATH] [artifact flags]
 ```
 
 ### Run leases
@@ -89,8 +112,9 @@ run locks and directories are never removed. The receipt counts each of them.
 ### Selection, volume guard and report
 
 Candidates are ordered by eligibility time, run hash and artifact ID. The shortest
-prefix whose measured file bytes cover the deficit to `--target-free-bytes` (default
-700,000,000,000) is selected. Nothing is selected when the volume already meets the
+prefix whose measured file bytes cover the deficit to `--target-free-bytes` (default:
+the scratch root volume's alert threshold, see [Watermark thresholds](#watermark-thresholds))
+is selected. Nothing is selected when the volume already meets the
 target. `--require-volume PATH` refuses before any read or removal unless the scratch
 root is on the same volume (drive or share on Windows, device elsewhere) as `PATH`.
 Execution re-checks each payload under its run lock, removes it and stops at the first

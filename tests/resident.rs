@@ -1582,3 +1582,158 @@ fn telemetry_cli_reports_watermark_advisory_without_failing() {
     assert_eq!(advisory.level, WatermarkLevel::Ok);
     assert_eq!(advisory.warn_below_bytes, 0);
 }
+
+/// Drive letter of the volume holding `path`, matching how profiles name volumes.
+fn volume_name(path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let resolved = path.canonicalize().unwrap();
+        if let Some(Component::Prefix(prefix)) = resolved.components().next() {
+            if let Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) = prefix.kind() {
+                return (drive.to_ascii_uppercase() as char).to_string();
+            }
+        }
+    }
+    let _ = path;
+    "D".into()
+}
+
+/// A storage-watermarks profile whose only volume holds `path`, alerting below `alert`.
+fn watermark_profile(path: &std::path::Path, alert: u64) -> String {
+    let volume = volume_name(path);
+    serde_json::json!({
+        "format": "oulipoly-membus-storage-watermarks/1",
+        "membus_scratchpads": {
+            "repository": "membus-scratchpads",
+            "commit": "9c51736a0000000000000000000000000000beef"
+        },
+        "volumes": {
+            volume.clone(): {
+                "tier": "hot",
+                "free_space": {
+                    "notice_below_bytes": alert.saturating_add(1),
+                    "alert_below_bytes": alert,
+                    "critical_below_bytes": alert - 1
+                },
+                "wear": {
+                    "rated_tbw": 2400,
+                    "service_life_years": 5,
+                    "daily_write_budget_gb": 1300,
+                    "percentage_used_notice": 70,
+                    "percentage_used_alert": 85
+                }
+            }
+        },
+        "scratchpads": { "volume": volume, "root": "${MEMBUS_SCRATCHPAD_ROOT}" }
+    })
+    .to_string()
+}
+
+fn disk_watermark_cli(
+    path: &std::path::Path,
+    flags: &[&std::ffi::OsStr],
+    env_profile: Option<&std::path::Path>,
+) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_scratch"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.env_remove("MEMBUS_STORAGE_WATERMARKS");
+    if let Some(profile) = env_profile {
+        command.env("MEMBUS_STORAGE_WATERMARKS", profile);
+    }
+    command
+        .args(["disk-watermark", "--path"])
+        .arg(path)
+        .args(flags)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn disk_watermark_cli_follows_edits_to_the_storage_profile() {
+    let dir = TempDir::new().unwrap();
+    let profile = dir.path().join("membus-storage-watermarks.json");
+    let config: [&std::ffi::OsStr; 2] = ["--watermark-config".as_ref(), profile.as_os_str()];
+
+    std::fs::write(&profile, watermark_profile(dir.path(), u64::MAX - 1)).unwrap();
+    let low = disk_watermark_cli(dir.path(), &config, None);
+    assert!(low.status.success(), "{low:?}");
+    assert!(String::from_utf8_lossy(&low.stderr).starts_with("advisory: "));
+    let advisory: WatermarkAdvisory = serde_json::from_slice(&low.stdout).unwrap();
+    assert_eq!(advisory.level, WatermarkLevel::Warning);
+    assert_eq!(advisory.warn_below_bytes, u64::MAX - 1);
+
+    // The same binary picks up a lowered alert threshold from the edited profile.
+    std::fs::write(&profile, watermark_profile(dir.path(), 2)).unwrap();
+    let fine = disk_watermark_cli(dir.path(), &config, None);
+    assert!(fine.status.success() && fine.stderr.is_empty(), "{fine:?}");
+    let advisory: WatermarkAdvisory = serde_json::from_slice(&fine.stdout).unwrap();
+    assert_eq!(advisory.level, WatermarkLevel::Ok);
+    assert_eq!(advisory.warn_below_bytes, 2);
+
+    // The environment variable names the profile when no flag does.
+    let from_env = disk_watermark_cli(dir.path(), &[], Some(&profile));
+    assert!(from_env.status.success(), "{from_env:?}");
+    let advisory: WatermarkAdvisory = serde_json::from_slice(&from_env.stdout).unwrap();
+    assert_eq!(advisory.warn_below_bytes, 2);
+}
+
+#[test]
+fn disk_watermark_cli_fails_closed_on_unusable_profiles() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("absent.json");
+    let corrupt = dir.path().join("corrupt.json");
+    std::fs::write(&corrupt, "{\"format\": ").unwrap();
+    let inverted = dir.path().join("inverted.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&watermark_profile(dir.path(), 1_000)).unwrap();
+    let volume = volume_name(dir.path());
+    value["volumes"][&volume]["free_space"]["critical_below_bytes"] = 5_000.into();
+    std::fs::write(&inverted, value.to_string()).unwrap();
+
+    for profile in [&missing, &corrupt, &inverted] {
+        let flags: [&std::ffi::OsStr; 2] = ["--watermark-config".as_ref(), profile.as_os_str()];
+        for output in [
+            disk_watermark_cli(dir.path(), &flags, None),
+            disk_watermark_cli(dir.path(), &[], Some(profile)),
+        ] {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("storage watermarks"),
+                "{output:?}"
+            );
+        }
+    }
+
+    // An explicit floor and an explicit profile are ambiguous together.
+    let both = disk_watermark_cli(
+        dir.path(),
+        &[
+            "--watermark-config".as_ref(),
+            corrupt.as_os_str(),
+            "--warn-free-bytes".as_ref(),
+            "0".as_ref(),
+        ],
+        None,
+    );
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+    assert!(both.stdout.is_empty());
+}
+
+#[test]
+fn disk_watermark_cli_uses_built_in_thresholds_only_when_unconfigured() {
+    let dir = TempDir::new().unwrap();
+    let output = disk_watermark_cli(dir.path(), &[], None);
+    assert!(output.status.success(), "{output:?}");
+    let advisory: WatermarkAdvisory = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        advisory.warn_below_bytes,
+        membus_scratchpads::watermark_policy::BUILT_IN_FREE_SPACE.alert_below_bytes
+    );
+    assert_eq!(advisory.warn_below_bytes, 700_000_000_000);
+}

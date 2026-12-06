@@ -176,8 +176,8 @@ Built directly on `membus` v2 (`195d00d53d5a2231ab75d08911e214d2ab56bf2b`):
 The pure offline `Backend` trait, `Core<B>`, and frozen v1 protocol extraction
 remain preserved for deterministic offline contract verification. See
 [the frozen protocol extraction](docs/CORE-CONTRACT.json),
-[source and receiving results](docs/SOURCE-RECEIVING.md), and
-[operating limits](docs/CORE-USAGE.md). The protocol extraction's exact SHA-256 is
+source and receiving results, and
+operating limits. The protocol extraction's exact SHA-256 is
 `d537f9e8bed9ac4d274c0b5a63d9ab72bea5c7648d364f12fffd72939a2485a8`.
 
 ## Verification
@@ -218,3 +218,5 @@ To verify all declared architectural budgets and compare against the committed b
 ```sh
 semantic-profiler check . --require-profile --base semantic-baseline.json
 ```
+
+Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-membus-scratchpads`).

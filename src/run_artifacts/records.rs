@@ -1,12 +1,9 @@
 //! Record schema a run keeps in Membus: key prefixes, the run record and artifact records.
 
-use membus::StoredRecord;
 use serde::{Deserialize, Serialize};
 
 use super::policy::{Consumption, RunUsage};
-use super::store::decode;
 use crate::disk_telemetry::RetentionClass;
-use crate::Result;
 
 /// Key prefix of every run record in a namespace. The suffix is the run hash.
 pub(crate) const RUN_PREFIX: &str = "artifact-run/v1/";
@@ -103,10 +100,4 @@ impl ArtifactRecord {
             ArtifactState::Ready(_) | ArtifactState::Consumed(..)
         )
     }
-}
-
-/// Owner and root binding of a stored run record, without exposing the record itself.
-pub(crate) fn run_binding(row: &StoredRecord) -> Result<(String, String)> {
-    let (_, record): (_, RunRecord) = decode(row)?;
-    Ok((record.owner, record.root_binding))
 }

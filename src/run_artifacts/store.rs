@@ -143,6 +143,12 @@ pub(crate) fn decode<T: DeserializeOwned>(row: &StoredRecord) -> Result<(u64, T)
     ))
 }
 
+/// Owner and root binding of a stored run record, without exposing the record itself.
+pub(crate) fn run_binding(row: &StoredRecord) -> Result<(String, String)> {
+    let (_, record): (_, RunRecord) = decode(row)?;
+    Ok((record.owner, record.root_binding))
+}
+
 pub(crate) fn map_membus_err(err: MembusError) -> Error {
     match err {
         MembusError::Conflict { .. } | MembusError::TxConflict(_) => Error::Conflict,

@@ -43,8 +43,8 @@ pub use policy::{Consumption, RunPolicy, RunUsage};
 pub use publication::{Artifact, ReapResult};
 pub use reclamation::{ReclaimCategory, RunStanding};
 pub(crate) use reclamation::{ReclaimablePayload, Reclaimed};
-pub(crate) use records::{run_binding, ARTIFACT_PREFIX, LEASE_PREFIX, RUN_PREFIX};
-pub(crate) use store::{decode, map_membus_err, scan_all};
+pub(crate) use records::{ARTIFACT_PREFIX, LEASE_PREFIX, RUN_PREFIX};
+pub(crate) use store::{decode, map_membus_err, run_binding, scan_all};
 pub use telemetry::{DirectoryFootprint, RunTelemetry};
 
 /// One run in a private, locally mounted artifact root. The root must already exist.

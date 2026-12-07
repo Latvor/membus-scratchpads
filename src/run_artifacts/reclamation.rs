@@ -81,6 +81,9 @@ pub(crate) struct RunSurvey {
 pub(crate) enum Reclaimed {
     /// The payload was fenced, unlinked and tombstoned. `None` when no file remained.
     Removed { file_bytes: Option<u64> },
+    /// An orphan tombstone and budget release committed durably, then unlinking the payload
+    /// file failed. The caller must account the released budget before failing the collection.
+    UnlinkFailedAfterBudgetRelease(Error),
     /// The run or record no longer carries the surveyed evidence, so nothing was touched.
     Changed,
     /// Another holder kept the run lock for the whole wait, so nothing was touched.
@@ -288,8 +291,10 @@ impl ArtifactRun {
             Some(&tombstone),
         )
         .await?;
-        let file_bytes = unlink(&self.payload(&tombstone.id))?;
-        Ok(Reclaimed::Removed { file_bytes })
+        match unlink(&self.payload(&tombstone.id)) {
+            Ok(file_bytes) => Ok(Reclaimed::Removed { file_bytes }),
+            Err(err) => Ok(Reclaimed::UnlinkFailedAfterBudgetRelease(err)),
+        }
     }
 }
 

@@ -871,3 +871,455 @@ async fn a_run_lock_taken_after_selection_leaves_that_payload_and_removes_the_re
     );
     assert!(!payload(root.path(), "second", "s").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reclaim_audit_on_live_run_with_held_lock_returns_report_not_os_error_33() {
+    use membus_scratchpads::{v2_resident::ScratchpadsV2, Action, Capacity, Request, Token};
+
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let inputs = TempDir::new().unwrap();
+    let core = ScratchpadsV2::with_default_namespace(
+        env.client().await,
+        Capacity::owned_pilot(1 << 20, 1 << 20, 64),
+    );
+    let session = Token::new("live-session", "g1");
+    core.execute(&Request {
+        op_id: "reg-live".into(),
+        caller: OWNER.into(),
+        action: Action::HolderRegister {
+            token: session.clone(),
+            registration_ref: "reg".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let run = env.open(root.path(), "live-run", OWNER, 0).await;
+    run.lease(&session).await.unwrap();
+    put(&run, inputs.path(), "keep", &[7u8; 16]).await;
+
+    // Hold the live run's OS lock across the entire audit (mandatory LockFileEx on Windows).
+    let _lock = hold_run_lock(root.path(), "live-run");
+    let audit = ReclaimAudit::new(env.client().await, DEFAULT_NAMESPACE, root.path(), OWNER)
+        .unwrap()
+        .with_probe(modelled_volume(root.path()))
+        .with_lock_wait(LOCK_WAIT);
+    let policy = GcPolicy {
+        target_free_bytes: u64::MAX,
+        idle_after_ms: u64::MAX,
+    };
+    let report = tokio::time::timeout(STALL_LIMIT, audit.dry_run(policy))
+        .await
+        .expect("audit must not stall on held lock")
+        .expect("audit must return an AuditReport, not Err(Unavailable / os error 33)");
+    assert!(!report.verified);
+    let failed: Vec<&str> = report
+        .verification
+        .checks
+        .iter()
+        .filter(|c| !c.holds)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert!(failed.contains(&"no_run_lock_contended"), "{failed:?}");
+    assert!(
+        !failed.contains(&"scratch_root_unchanged"),
+        "holding .lock must not fail scratch_root_unchanged: {failed:?}"
+    );
+    assert!(
+        !failed.contains(&"live_payloads_match_published_sha256"),
+        "live payload remains intact and hashed: {failed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reclaim_audit_tracks_update_receipts_and_foreign_owner_lease_as_live() {
+    use membus_scratchpads::{
+        v2_resident::{update_receipt_prefix, ScratchpadsV2},
+        Action, Capacity, Holder, Request, Token,
+    };
+
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let inputs = TempDir::new().unwrap();
+    let core = ScratchpadsV2::with_default_namespace(
+        env.client().await,
+        Capacity::owned_pilot(1 << 20, 1 << 20, 64),
+    );
+    let session = Token::new("audit-session", "g1");
+    core.execute(&Request {
+        op_id: "reg-audit-session".into(),
+        caller: OWNER.into(),
+        action: Action::HolderRegister {
+            token: session.clone(),
+            registration_ref: "reg".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let created = core
+        .execute(&Request {
+            op_id: "create-audit-doc".into(),
+            caller: OWNER.into(),
+            action: Action::Create {
+                doc_id: "audit-doc".into(),
+                holder: Holder::Session(session.clone()),
+                body_bytes: b"v1".to_vec(),
+            },
+        })
+        .await
+        .unwrap();
+    let u1 = core
+        .execute(&Request {
+            op_id: "audit-upd-1".into(),
+            caller: OWNER.into(),
+            action: Action::Update {
+                doc_id: "audit-doc".into(),
+                expected: created.version,
+                body_bytes: b"v2".to_vec(),
+            },
+        })
+        .await
+        .unwrap();
+    core.execute(&Request {
+        op_id: "audit-upd-2".into(),
+        caller: OWNER.into(),
+        action: Action::Update {
+            doc_id: "audit-doc".into(),
+            expected: u1.version,
+            body_bytes: b"v3".to_vec(),
+        },
+    })
+    .await
+    .unwrap();
+
+    // Also synthesize a run leased to a closed holder owned by a foreign owner: both
+    // collector and audit oracle must treat that foreign-owner session as unknown/live.
+    let foreign_session = Token::new("foreign-closed", "g1");
+    let fhv = core
+        .execute(&Request {
+            op_id: "reg-foreign".into(),
+            caller: "other-owner".into(),
+            action: Action::HolderRegister {
+                token: foreign_session.clone(),
+                registration_ref: "reg".into(),
+            },
+        })
+        .await
+        .unwrap()
+        .version;
+    core.execute(&Request {
+        op_id: "close-foreign".into(),
+        caller: "other-owner".into(),
+        action: Action::HolderClose {
+            token: foreign_session.clone(),
+            expected: fhv,
+            closure_ref: "closed".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let run = env.open(root.path(), "foreign-leased", OWNER, 0).await;
+    put(&run, inputs.path(), "payload", &[3u8; 8]).await;
+    let lease_key = format!(
+        "run-lease/v1/{}/{}",
+        run_hash("foreign-leased"),
+        digest(&serde_json::to_vec(&foreign_session).unwrap())
+    );
+    let lease_val = serde_json::to_vec(&serde_json::json!({
+        "session": foreign_session,
+        "leased_at_ms": 1u64
+    }))
+    .unwrap();
+    env.client()
+        .await
+        .put(DEFAULT_NAMESPACE, lease_key.as_bytes(), &lease_val, Ack::Flush)
+        .await
+        .unwrap();
+
+    let audit = ReclaimAudit::new(env.client().await, DEFAULT_NAMESPACE, root.path(), OWNER)
+        .unwrap()
+        .with_probe(modelled_volume(root.path()));
+    let policy = GcPolicy {
+        target_free_bytes: u64::MAX,
+        idle_after_ms: u64::MAX,
+    };
+    let report = audit.dry_run(policy).await.unwrap();
+    assert!(report.verified, "{:?}", report.verification.checks);
+    assert_eq!(report.receipt.runs.live_session, 1);
+    assert_eq!(report.receipt.sessions.unknown, 1);
+    assert!(report.receipt.items.is_empty());
+    let proof = report
+        .verification
+        .live_sessions
+        .iter()
+        .find(|p| p.session == session)
+        .expect("audit-session proof");
+    assert_eq!(proof.held_documents, 1);
+    assert_eq!(proof.update_receipts, 2);
+
+    // Confirm the update receipts live under the per-document prefix.
+    let prefix = update_receipt_prefix("audit-doc").unwrap();
+    let scan = env
+        .client()
+        .await
+        .scan_prefix(DEFAULT_NAMESPACE, &prefix, ScanOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(scan.records.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_collection_continues_past_contended_skip_and_reports_target_short_by_skips() {
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let inputs = TempDir::new().unwrap();
+    let r1 = env.open(root.path(), "r1", OWNER, 0).await;
+    let r2 = env.open(root.path(), "r2", OWNER, 0).await;
+    put_consumed(&r1, inputs.path(), "p1", &[1u8; 12]).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    put_consumed(&r2, inputs.path(), "p2", &[2u8; 21]).await;
+
+    // Case 1: deficit 12; first candidate (12 bytes) becomes contended at removal ->
+    // collector continues past the precomputed prefix to the 21-byte payload and reaches TargetReached!
+    let r1_hash = run_hash("r1");
+    let held: Arc<Mutex<Option<File>>> = Arc::default();
+    let armed = Arc::new(AtomicBool::new(true));
+    let observer = {
+        let (held, armed, root, r1_hash) = (
+            Arc::clone(&held),
+            Arc::clone(&armed),
+            root.path().to_path_buf(),
+            r1_hash.clone(),
+        );
+        Arc::new(move |item: &GcItem| {
+            if item.run == r1_hash && armed.swap(false, Ordering::SeqCst) {
+                *held.lock().unwrap() = Some(hold_run_lock(&root, "r1"));
+            }
+        })
+    };
+    let available = CAPACITY - tree_bytes(root.path());
+    let gc = env
+        .gc(root.path())
+        .await
+        .with_lock_wait(LOCK_WAIT)
+        .with_removal_observer(observer);
+    let receipt = gc
+        .execute(
+            "extend-past-skip",
+            GcPolicy {
+                target_free_bytes: available + 12,
+                idle_after_ms: u64::MAX,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.outcome, GcOutcome::TargetReached);
+    assert_eq!(receipt.reclaimable.total.file_bytes, 33);
+    assert_eq!(receipt.bytes_reclaimed, 21);
+    assert_eq!(receipt.skipped.contended, ClassTotals { count: 1, bytes: 12 });
+    assert_eq!(receipt.contended_runs, [r1_hash.as_str()]);
+    assert!(!payload(root.path(), "r2", "p2").exists());
+    assert!(payload(root.path(), "r1", "p1").exists());
+    drop(held.lock().unwrap().take());
+
+    // Case 2: deficit 30 with 12 + 21 = 33 reclaimable; first run contended ->
+    // second (21 bytes) is reclaimed, leaving 21 < 30 while reclaimable (33) >= 30 ->
+    // reports TargetShortBySkips (never TargetUnreachable)!
+    let root2 = TempDir::new().unwrap();
+    let r3 = env.open(root2.path(), "r3", OWNER, 0).await;
+    let r4 = env.open(root2.path(), "r4", OWNER, 0).await;
+    put_consumed(&r3, inputs.path(), "p3", &[3u8; 12]).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    put_consumed(&r4, inputs.path(), "p4", &[4u8; 21]).await;
+    let r3_hash = run_hash("r3");
+    let held2: Arc<Mutex<Option<File>>> = Arc::default();
+    let armed2 = Arc::new(AtomicBool::new(true));
+    let observer2 = {
+        let (held2, armed2, root2, r3_hash) = (
+            Arc::clone(&held2),
+            Arc::clone(&armed2),
+            root2.path().to_path_buf(),
+            r3_hash.clone(),
+        );
+        Arc::new(move |item: &GcItem| {
+            if item.run == r3_hash && armed2.swap(false, Ordering::SeqCst) {
+                *held2.lock().unwrap() = Some(hold_run_lock(&root2, "r3"));
+            }
+        })
+    };
+    let available2 = CAPACITY - tree_bytes(root2.path());
+    let gc2 = env
+        .gc(root2.path())
+        .await
+        .with_lock_wait(LOCK_WAIT)
+        .with_removal_observer(observer2);
+    let short = gc2
+        .execute(
+            "short-by-skips",
+            GcPolicy {
+                target_free_bytes: available2 + 30,
+                idle_after_ms: u64::MAX,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(short.outcome, GcOutcome::TargetShortBySkips);
+    assert_eq!(short.reclaimable.total.file_bytes, 33);
+    assert_eq!(short.bytes_reclaimed, 21);
+    assert_eq!(short.skipped.contended, ClassTotals { count: 1, bytes: 12 });
+    drop(held2.lock().unwrap().take());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_unlink_failure_after_tombstone_records_released_budget_in_failed_receipt() {
+    use membus_scratchpads::{v2_resident::ScratchpadsV2, Action, Capacity, Request, Token};
+
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let inputs = TempDir::new().unwrap();
+    let core = ScratchpadsV2::with_default_namespace(
+        env.client().await,
+        Capacity::owned_pilot(1 << 20, 1 << 20, 64),
+    );
+    let session = Token::new("orphan-session", "g1");
+    let hv = core
+        .execute(&Request {
+            op_id: "reg-orphan-s".into(),
+            caller: OWNER.into(),
+            action: Action::HolderRegister {
+                token: session.clone(),
+                registration_ref: "reg".into(),
+            },
+        })
+        .await
+        .unwrap()
+        .version;
+    let run = env.open(root.path(), "orphan-run", OWNER, 0).await;
+    run.lease(&session).await.unwrap();
+    put(&run, inputs.path(), "draft", &[9u8; 19]).await;
+    core.execute(&Request {
+        op_id: "close-orphan-s".into(),
+        caller: OWNER.into(),
+        action: Action::HolderClose {
+            token: session,
+            expected: hv,
+            closure_ref: "done".into(),
+        },
+    })
+    .await
+    .unwrap();
+
+    // Right before reclaim runs, replace the payload file with a directory so the orphan
+    // tombstone + budget release commits durably and then unlink fails with Error::Corrupt.
+    let target_file = payload(root.path(), "orphan-run", "draft");
+    let observer = Arc::new(move |_: &GcItem| {
+        fs::remove_file(&target_file).unwrap();
+        fs::create_dir(&target_file).unwrap();
+    });
+    let gc = env.gc(root.path()).await.with_removal_observer(observer);
+    let failed = gc
+        .execute(
+            "orphan-unlink-fail",
+            GcPolicy {
+                target_free_bytes: u64::MAX,
+                idle_after_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.outcome, GcOutcome::Failed);
+    assert_eq!(failed.budget_released_bytes, 19);
+    assert_eq!(failed.files_removed, 0);
+    assert_eq!(failed.missing_payloads, 0);
+    assert_eq!(run.usage().await.unwrap().charged_bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn started_op_id_refuses_concurrent_execution_and_crash_adoption_preserves_prior_removals() {
+    use tokio::sync::Notify;
+
+    let env = TestEnv::start().await;
+    let root = TempDir::new().unwrap();
+    let inputs = TempDir::new().unwrap();
+    let r1 = env.open(root.path(), "c1", OWNER, 0).await;
+    let r2 = env.open(root.path(), "c2", OWNER, 0).await;
+    let r3 = env.open(root.path(), "c3", OWNER, 0).await;
+    put_consumed(&r1, inputs.path(), "a", &[1u8; 10]).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    put_consumed(&r2, inputs.path(), "b", &[2u8; 20]).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    put_consumed(&r3, inputs.path(), "c", &[3u8; 40]).await;
+
+    let available = CAPACITY - tree_bytes(root.path());
+    // Deficit 25 requires a (10) + b (20) = 30, leaving c (40) beyond target.
+    let policy = GcPolicy {
+        target_free_bytes: available + 25,
+        idle_after_ms: u64::MAX,
+    };
+    let claim_ttl = Duration::from_millis(250);
+
+    // Attempt 1 removes `a` (and checkpoints it into Started), then blocks before removing `b`.
+    let paused = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observer = {
+        let (paused, release, seen) = (
+            Arc::clone(&paused),
+            Arc::clone(&release),
+            Arc::clone(&seen),
+        );
+        Arc::new(move |_: &GcItem| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                paused.notify_one();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(release.notified());
+                });
+                panic!("simulated crash before removing second item");
+            }
+        })
+    };
+    let gc1 = env
+        .gc(root.path())
+        .await
+        .with_claim_ttl(claim_ttl)
+        .with_removal_observer(observer);
+    let task1 = tokio::spawn(async move { gc1.execute("shared-op", policy).await });
+
+    tokio::time::timeout(Duration::from_secs(5), paused.notified())
+        .await
+        .expect("attempt 1 should pause on second item");
+    assert!(!payload(root.path(), "c1", "a").exists(), "item a was durably removed");
+    assert!(payload(root.path(), "c2", "b").exists(), "item b not yet removed");
+
+    // While attempt 1 is live, a concurrent execute with the same op-id is refused without surveying.
+    let gc2 = env.gc(root.path()).await.with_claim_ttl(claim_ttl);
+    assert_eq!(
+        gc2.execute("shared-op", policy).await,
+        Err(Error::PendingConflict)
+    );
+    assert!(payload(root.path(), "c2", "b").exists());
+    assert!(payload(root.path(), "c3", "c").exists());
+
+    // Simulate a crash of attempt 1 without releasing its lease.
+    release.notify_one();
+    let crashed = task1.await.expect_err("attempt 1 should terminate via simulated crash");
+    assert!(crashed.is_panic());
+
+    // Wait for the crashed attempt's claim lease to expire, then adopt and finish cleanly.
+    tokio::time::sleep(claim_ttl + Duration::from_millis(100)).await;
+    let adopted = gc2.execute("shared-op", policy).await.unwrap();
+    assert_eq!(adopted.outcome, GcOutcome::TargetReached);
+    assert_eq!(adopted.files_removed, 2);
+    assert_eq!(adopted.bytes_reclaimed, 30);
+    assert_eq!(adopted.budget_released_bytes, 30);
+    let ids: Vec<&str> = adopted.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["a", "b"], "adopted receipt must include attempt 1's removal a plus b");
+    assert!(!payload(root.path(), "c1", "a").exists());
+    assert!(!payload(root.path(), "c2", "b").exists());
+    assert!(
+        payload(root.path(), "c3", "c").exists(),
+        "crash adoption must not over-collect beyond the original deficit"
+    );
+    // Subsequent replay returns the exact combined Finished receipt.
+    assert_eq!(gc2.execute("shared-op", policy).await.unwrap(), adopted);
+}

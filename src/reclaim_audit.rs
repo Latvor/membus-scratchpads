@@ -62,6 +62,10 @@ pub const AUDIT_FORMAT: u32 = 1;
 
 const HOLDER_PREFIX: &[u8] = b"holder/";
 const DOCUMENT_PREFIX: &[u8] = b"doc/";
+const UPDATE_PREFIX: &[u8] = b"update/";
+/// Run lock filename excluded from content hashing so the oracle stays independent of
+/// `run_artifacts::run_lock` and does not trip Windows mandatory byte-range locks.
+const RUN_LOCK_FILE: &[u8] = b".lock";
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: symbolic links and junctions.
 #[cfg(windows)]
 const REPARSE_POINT: u32 = 0x400;
@@ -102,6 +106,9 @@ pub struct SessionProof {
     pub file_bytes: u64,
     /// Scratchpad documents the session pins open.
     pub held_documents: u64,
+    /// Permanent per-document update receipts attached to those held documents.
+    #[serde(default)]
+    pub update_receipts: u64,
     /// Selected payloads in runs the session leases. Zero when untouched.
     pub selected: u64,
     pub digest_before: String,
@@ -304,6 +311,10 @@ enum Entry {
         bytes: u64,
         modified_ns: Option<u64>,
     },
+    /// An entry that vanished or could not be read under contention during capture.
+    Unreadable {
+        error: String,
+    },
 }
 
 /// Every record of a namespace and every entry below a scratch root.
@@ -369,23 +380,74 @@ impl Capture {
             .filter(|entry| matches!(entry, Entry::File { sha256: Some(_), .. }))
             .count() as u64
     }
+
+    fn unreadable_entries(&self) -> u64 {
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry, Entry::Unreadable { .. }))
+            .count() as u64
+    }
 }
 
 /// Record every entry below `root`. Hashes the content of files inside the `hashed` run
-/// directories. Links and junctions are recorded and never followed.
+/// directories except the run lock file itself. Links and junctions are recorded and never
+/// followed. Transient per-entry `NotFound` and lock-violation errors are recorded as
+/// `Entry::Unreadable` rather than aborting the capture.
 fn walk(root: &Path, hashed: &BTreeSet<String>) -> Result<BTreeMap<Vec<u8>, Entry>> {
     let mut entries = BTreeMap::new();
     let mut pending = vec![(root.to_path_buf(), Vec::new())];
     while let Some((directory, prefix)) = pending.pop() {
-        for item in fs::read_dir(&directory).map_err(io_error)? {
-            let item = item.map_err(io_error)?;
+        let dir_entries = match fs::read_dir(&directory) {
+            Ok(iter) => iter,
+            Err(err) if !prefix.is_empty() && is_transient_or_lock(&err) => {
+                entries.insert(
+                    prefix,
+                    Entry::Unreadable {
+                        error: err.to_string(),
+                    },
+                );
+                continue;
+            }
+            Err(err) => return Err(io_error(err)),
+        };
+        for item in dir_entries {
+            let item = match item {
+                Ok(item) => item,
+                Err(err) if is_transient_or_lock(&err) => {
+                    let mut key = prefix.clone();
+                    if !key.is_empty() {
+                        key.push(b'/');
+                    }
+                    key.extend_from_slice(b"<unreadable-dir-entry>");
+                    entries.insert(
+                        key,
+                        Entry::Unreadable {
+                            error: err.to_string(),
+                        },
+                    );
+                    continue;
+                }
+                Err(err) => return Err(io_error(err)),
+            };
             let mut relative: Vec<u8> = prefix.clone();
             if !relative.is_empty() {
                 relative.push(b'/');
             }
             relative.extend_from_slice(item.file_name().as_encoded_bytes());
             let path = item.path();
-            let metadata = path.symlink_metadata().map_err(io_error)?;
+            let metadata = match path.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(err) if is_transient_or_lock(&err) => {
+                    entries.insert(
+                        relative,
+                        Entry::Unreadable {
+                            error: err.to_string(),
+                        },
+                    );
+                    continue;
+                }
+                Err(err) => return Err(io_error(err)),
+            };
             let modified_ns = metadata
                 .modified()
                 .ok()
@@ -401,8 +463,26 @@ fn walk(root: &Path, hashed: &BTreeSet<String>) -> Result<BTreeMap<Vec<u8>, Entr
                 Entry::Directory { modified_ns }
             } else {
                 let sha256 = match relative.split(|b| *b == b'/').collect::<Vec<_>>()[..] {
+                    [run, name]
+                        if name == RUN_LOCK_FILE
+                            && std::str::from_utf8(run).is_ok_and(|r| hashed.contains(r)) =>
+                    {
+                        None
+                    }
                     [run, _, ..] if std::str::from_utf8(run).is_ok_and(|r| hashed.contains(r)) => {
-                        Some(hash_file(&path)?)
+                        match hash_file(&path) {
+                            Ok(digest) => Some(digest),
+                            Err(err) if is_transient_or_lock(&err) => {
+                                entries.insert(
+                                    relative,
+                                    Entry::Unreadable {
+                                        error: err.to_string(),
+                                    },
+                                );
+                                continue;
+                            }
+                            Err(err) => return Err(io_error(err)),
+                        }
                     }
                     _ => None,
                 };
@@ -418,6 +498,20 @@ fn walk(root: &Path, hashed: &BTreeSet<String>) -> Result<BTreeMap<Vec<u8>, Entr
     Ok(entries)
 }
 
+fn is_transient_or_lock(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33).
+        if matches!(err.raw_os_error(), Some(32 | 33)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -429,12 +523,12 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn hash_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(io_error)?;
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     loop {
-        let count = file.read(&mut buffer).map_err(io_error)?;
+        let count = file.read(&mut buffer)?;
         if count == 0 {
             return Ok(format!("{:x}", hash.finalize()));
         }
@@ -485,6 +579,7 @@ struct OrphanView {
 
 #[derive(Deserialize)]
 struct PinsView {
+    doc_id: String,
     pins: Vec<Pin>,
 }
 
@@ -639,17 +734,17 @@ impl Model {
         Ok(Self { holders, runs })
     }
 
-    /// An absent holder or one without a closure witness keeps its leased runs live.
-    fn live(&self, session: &Token) -> bool {
+    /// An absent, foreign-owner, or open holder keeps its leased runs live.
+    fn live(&self, owner: &str, session: &Token) -> bool {
         self.holders
             .get(session)
-            .is_none_or(|holder| holder.closure.is_none())
+            .is_none_or(|holder| holder.owner != owner || holder.closure.is_none())
     }
 
     fn live_runs(&self) -> BTreeSet<String> {
         self.runs
             .iter()
-            .filter(|(_, run)| run.leases.iter().any(|s| self.live(s)))
+            .filter(|(_, run)| run.leases.iter().any(|s| self.live(&run.owner, s)))
             .map(|(hash, _)| hash.clone())
             .collect()
     }
@@ -664,6 +759,7 @@ impl Model {
             let Some((holder, witness)) = self
                 .holders
                 .get(session)
+                .filter(|holder| holder.owner == run.owner)
                 .and_then(|holder| Some((holder, holder.closure.as_ref()?)))
             else {
                 return Ok(Standing::Live);
@@ -837,7 +933,7 @@ fn expect(
             };
             let (category, logical_bytes, evidence, eligible_at_ms) = eligible;
             let file_bytes = match entries.get(&payload_path(hash, &payload.id)) {
-                None => None,
+                None | Some(Entry::Unreadable { .. }) => None,
                 Some(Entry::File { bytes, .. }) => Some(*bytes),
                 Some(_) => return Err(Error::Corrupt),
             };
@@ -940,6 +1036,7 @@ struct Footprint {
     files: u64,
     file_bytes: u64,
     documents: u64,
+    update_receipts: u64,
 }
 
 fn footprint(capture: &Capture, model: &Model, session: &Token) -> Result<Footprint> {
@@ -956,6 +1053,7 @@ fn footprint(capture: &Capture, model: &Model, session: &Token) -> Result<Footpr
         files: 0,
         file_bytes: 0,
         documents: 0,
+        update_receipts: 0,
     };
     let leased = model
         .runs
@@ -988,13 +1086,21 @@ fn footprint(capture: &Capture, model: &Model, session: &Token) -> Result<Footpr
     }
     let holder = Holder::Session(session.clone());
     for (key, edition) in with_prefix(&capture.records, DOCUMENT_PREFIX) {
-        let pins = decode::<Record<PinsView>>(&edition.value)?.value.pins;
-        if pins
+        let view = decode::<Record<PinsView>>(&edition.value)?.value;
+        if view
+            .pins
             .iter()
             .any(|pin| pin.holder == holder && pin.closure_ref.is_none())
         {
             print.documents += 1;
             lines.push(line("record", key, edition)?);
+            let mut receipt_prefix = UPDATE_PREFIX.to_vec();
+            receipt_prefix.extend_from_slice(digest(view.doc_id.as_bytes()).as_bytes());
+            receipt_prefix.push(b'/');
+            for (receipt_key, receipt_edition) in with_prefix(&capture.records, &receipt_prefix) {
+                print.update_receipts += 1;
+                lines.push(line("record", receipt_key, receipt_edition)?);
+            }
         }
     }
     print.digest = digest(&json(&lines)?);
@@ -1130,13 +1236,23 @@ pub fn verify(before: &Capture, after: &Capture, receipt: &GcReceipt) -> Result<
         format!("{stored} new collection receipts"),
     );
     let entries_changed = changed_keys(&before.entries, &after.entries);
+    let unreadable_before = before.unreadable_entries();
+    let unreadable_after = after.unreadable_entries();
     checks.add(
         "scratch_root_unchanged",
-        entries_changed == 0,
-        format!(
-            "{entries_changed} of {} entries added, changed or removed",
-            before.entries.len()
-        ),
+        entries_changed == 0 && unreadable_before == 0 && unreadable_after == 0,
+        if unreadable_before == 0 && unreadable_after == 0 {
+            format!(
+                "{entries_changed} of {} entries added, changed or removed",
+                before.entries.len()
+            )
+        } else {
+            format!(
+                "{entries_changed} of {} entries added, changed or removed; \
+                 {unreadable_before} unreadable before, {unreadable_after} unreadable after",
+                before.entries.len()
+            )
+        },
     );
     checks.add(
         "selection_disjoint_from_live_sessions",
@@ -1236,6 +1352,7 @@ pub fn verify(before: &Capture, after: &Capture, receipt: &GcReceipt) -> Result<
             files: was.files,
             file_bytes: was.file_bytes,
             held_documents: was.documents,
+            update_receipts: was.update_receipts,
             selected: chosen,
             digest_before: was.digest,
             digest_after: now_print.digest,

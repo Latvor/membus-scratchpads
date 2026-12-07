@@ -8,7 +8,7 @@ use super::policy::now_ms;
 use super::store::{decode, map_membus_err, scan_all};
 use super::ArtifactRun;
 use crate::v2_resident::ScratchpadsV2;
-use crate::{digest, json, Capacity, Error, Holder, Result, Token};
+use crate::{digest, json, Capacity, Error, Result, Token};
 
 /// A run's binding to one session holder. It ends only by that session's explicit closure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +95,8 @@ impl ArtifactRun {
             .collect()
     }
 
-    /// Read each leased session's closure. An open or unknown session keeps the run live.
+    /// Read each leased session's closure. An open, unknown, or foreign-owner session keeps
+    /// the run live.
     pub(super) async fn lease_state(&self, leases: &[RunLease]) -> Result<Leases> {
         if leases.is_empty() {
             return Ok(Leases::None);
@@ -104,13 +105,18 @@ impl ArtifactRun {
         let mut closed_at_ms = 0u64;
         let mut witnesses = Vec::with_capacity(leases.len());
         for lease in leases {
-            let holder = Holder::Session(lease.session.clone());
-            match sessions.holder_closure_stat(&holder).await {
-                Ok((Some(witness), stat)) => {
+            match sessions.holder_with_stat(&lease.session).await {
+                Ok((snapshot, stat)) => {
+                    if snapshot.record.value.owner_claim != self.owner {
+                        return Ok(Leases::Live);
+                    }
+                    let Some(witness) = snapshot.record.value.closure_ref else {
+                        return Ok(Leases::Live);
+                    };
                     closed_at_ms = closed_at_ms.max(stat.written_at_ms);
                     witnesses.push((&lease.session, witness));
                 }
-                Ok((None, _)) | Err(Error::UnknownHolder) => return Ok(Leases::Live),
+                Err(Error::UnknownHolder) => return Ok(Leases::Live),
                 Err(err) => return Err(err),
             }
         }

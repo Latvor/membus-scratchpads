@@ -475,10 +475,22 @@ impl<B: Backend> Core<B> {
         }
     }
     fn require_open(&mut self, h: &Holder) -> Result<()> {
-        if self.state(h)?.1.is_some() {
-            Err(Error::HolderClosed)
-        } else {
-            Ok(())
+        h.validate()?;
+        match h {
+            Holder::Session(t) => {
+                if self.holder(t)?.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                Ok(())
+            }
+            Holder::Alias(t) => {
+                let a = self.alias(t)?;
+                if a.record.value.closure_ref.is_some() {
+                    return Err(Error::HolderClosed);
+                }
+                // An unreconciled alias whose bound sessions all ended cannot admit a new hold.
+                self.alias_has_open_member(&a.record.value)
+            }
         }
     }
     fn outcome(version: u64, sealed: bool) -> Outcome {
@@ -495,6 +507,11 @@ impl<B: Backend> Core<B> {
             Ok(())
         }
     }
+    /// Execute a scratchpad operation against the offline core.
+    ///
+    /// Cross-owner holder attachment is permitted on `Create` and `Pin` so a document owner
+    /// can retain a document on behalf of a sharing session or alias; only the holder's own
+    /// `owner_claim` / `owner_scope` may later `Unpin`, `HolderClose`, or `AliasClose`.
     pub fn execute(&mut self, req: &Request) -> Result<Outcome> {
         identifier(&req.op_id)?;
         identifier(&req.caller)?;
@@ -890,12 +907,19 @@ impl<B: Backend> Core<B> {
         if let Some(s) = &existing {
             Self::validate_document(doc_id, &s.record.value)?;
         }
-        let applied =
-            existing.as_ref().is_some_and(|s| {
-                s.record.value.pins.iter().any(|p| {
-                    p.holder == *holder && p.op_id == req.op_id && p.payload_digest == hash
-                })
-            });
+        let matching_pin = existing
+            .as_ref()
+            .and_then(|s| s.record.value.pins.iter().find(|p| p.op_id == req.op_id));
+        if let Some(p) = matching_pin {
+            if p.holder != *holder || p.payload_digest != hash {
+                return Err(Error::OperationMismatch);
+            }
+            if intent.as_ref().is_some_and(|i| i.record.value.completed) {
+                let s = existing.as_ref().expect("existing document for matched pin");
+                return Ok(Self::outcome(s.version, s.record.value.sealed));
+            }
+        }
+        let applied = matching_pin.is_some();
         if existing.as_ref().is_some_and(|s| s.record.value.sealed) {
             return Err(Error::DocumentGone);
         }

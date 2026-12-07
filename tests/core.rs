@@ -903,3 +903,147 @@ fn cli_rejects_invalid_flags_before_connecting_pipe() {
         "option --growth-bytes is not valid for this command"
     );
 }
+
+#[test]
+fn v1_core_refuses_create_and_pin_through_finished_unreconciled_alias() {
+    let mut c = core(Memory::default());
+    let a = Token::new("A", "1");
+    let b = Token::new("B", "1");
+    register(&mut c, &a, "owner");
+    register(&mut c, &b, "owner");
+    let alias = Token::new("finished-alias", "1");
+    c.execute(&req(
+        "create-alias",
+        "scope",
+        Action::AliasCreate {
+            token: alias.clone(),
+            bound_sessions: vec![a.clone()],
+        },
+    ))
+    .unwrap();
+    let existing_v = create(&mut c, "existing", Holder::Session(b));
+    // Close the sole bound session without reconciling the alias.
+    close(&mut c, &a, "owner");
+
+    let writes_before = c.backend.state.lock().unwrap().writes;
+    let allowance_before = c.capacity.remaining().unwrap();
+    assert_eq!(
+        c.execute(&req(
+            "create-via-finished-alias",
+            "owner",
+            Action::Create {
+                doc_id: "never-created".into(),
+                holder: Holder::Alias(alias.clone()),
+                body_bytes: b"rejected".to_vec(),
+            },
+        )),
+        Err(Error::HolderClosed)
+    );
+    assert_eq!(
+        c.execute(&req(
+            "pin-via-finished-alias",
+            "owner",
+            Action::Pin {
+                doc_id: "existing".into(),
+                expected: existing_v,
+                holder: Holder::Alias(alias.clone()),
+            },
+        )),
+        Err(Error::HolderClosed)
+    );
+    assert_eq!(c.backend.state.lock().unwrap().writes, writes_before);
+    assert_eq!(c.capacity.remaining().unwrap(), allowance_before);
+    assert_eq!(c.document("never-created"), Err(Error::NotFound));
+
+    // When the alias's sole bound session record is unknown, Create also refuses with UnknownHolder.
+    let missing_hk = c
+        .backend
+        .state
+        .lock()
+        .unwrap()
+        .map
+        .iter()
+        .find_map(|(k, (_, bytes))| {
+            if !k.starts_with("holder/") {
+                return None;
+            }
+            let r: Record<SessionHolder> = serde_json::from_slice(bytes).unwrap();
+            (r.value.token == a).then_some(k.clone())
+        })
+        .unwrap();
+    c.backend.state.lock().unwrap().map.remove(&missing_hk);
+    assert_eq!(
+        c.execute(&req(
+            "create-via-unknown-alias-member",
+            "owner",
+            Action::Create {
+                doc_id: "never-created-2".into(),
+                holder: Holder::Alias(alias),
+                body_bytes: b"rejected".to_vec(),
+            },
+        )),
+        Err(Error::UnknownHolder)
+    );
+    assert_eq!(c.backend.state.lock().unwrap().writes, writes_before);
+    assert_eq!(c.capacity.remaining().unwrap(), allowance_before);
+}
+
+#[test]
+fn replaying_completed_create_or_pin_after_seal_succeeds_matching_v2() {
+    let mut c = core(Memory::default());
+    let s1 = Token::new("S1", "1");
+    let s2 = Token::new("S2", "1");
+    register(&mut c, &s1, "owner");
+    register(&mut c, &s2, "owner");
+    let create_req = req(
+        "create-replay-after-seal",
+        "owner",
+        Action::Create {
+            doc_id: "sealed-replay".into(),
+            holder: Holder::Session(s1.clone()),
+            body_bytes: b"body".to_vec(),
+        },
+    );
+    let created = c.execute(&create_req).unwrap();
+    let pin_req = req(
+        "pin-replay-after-seal",
+        "owner",
+        Action::Pin {
+            doc_id: "sealed-replay".into(),
+            expected: created.version,
+            holder: Holder::Session(s2.clone()),
+        },
+    );
+    c.execute(&pin_req).unwrap();
+    close(&mut c, &s1, "owner");
+    close(&mut c, &s2, "owner");
+    let sealed = reconcile(&mut c, "sealed-replay", "seal-doc");
+    assert!(sealed.sealed);
+
+    // Exact replay of already-applied Create or Pin after seal returns Ok(sealed=true).
+    let replayed_create = c.execute(&create_req).unwrap();
+    assert_eq!(replayed_create.version, sealed.version);
+    assert!(replayed_create.sealed);
+    let replayed_pin = c.execute(&pin_req).unwrap();
+    assert_eq!(replayed_pin.version, sealed.version);
+    assert!(replayed_pin.sealed);
+
+    // Same op_id with altered payload still refuses with OperationMismatch.
+    let mut altered = create_req.clone();
+    altered.caller = "impostor".into();
+    assert_eq!(c.execute(&altered), Err(Error::OperationMismatch));
+
+    // A fresh Create with a new op_id still returns DocumentGone.
+    assert_eq!(
+        c.execute(&req(
+            "fresh-create-after-seal",
+            "owner",
+            Action::Create {
+                doc_id: "sealed-replay".into(),
+                holder: Holder::Session(s1),
+                body_bytes: b"new".to_vec(),
+            },
+        )),
+        Err(Error::DocumentGone)
+    );
+}

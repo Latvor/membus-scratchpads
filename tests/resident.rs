@@ -1599,9 +1599,11 @@ fn volume_name(path: &std::path::Path) -> String {
     "D".into()
 }
 
-/// A storage-watermarks profile whose only volume holds `path`, alerting below `alert`.
+/// A storage-watermarks profile listing a valid >=700 GB scratchpads volume plus the volume
+/// holding `path`, alerting below `alert`.
 fn watermark_profile(path: &std::path::Path, alert: u64) -> String {
     let volume = volume_name(path);
+    let scratch_vol = if volume == "Z" { "Y" } else { "Z" };
     serde_json::json!({
         "format": "oulipoly-membus-storage-watermarks/1",
         "membus_scratchpads": {
@@ -1609,12 +1611,12 @@ fn watermark_profile(path: &std::path::Path, alert: u64) -> String {
             "commit": "9c51736a0000000000000000000000000000beef"
         },
         "volumes": {
-            volume.clone(): {
+            scratch_vol: {
                 "tier": "hot",
                 "free_space": {
-                    "notice_below_bytes": alert.saturating_add(1),
-                    "alert_below_bytes": alert,
-                    "critical_below_bytes": alert - 1
+                    "notice_below_bytes": 1_000_000_000_000u64,
+                    "alert_below_bytes": 700_000_000_000u64,
+                    "critical_below_bytes": 400_000_000_000u64
                 },
                 "wear": {
                     "rated_tbw": 2400,
@@ -1623,9 +1625,24 @@ fn watermark_profile(path: &std::path::Path, alert: u64) -> String {
                     "percentage_used_notice": 70,
                     "percentage_used_alert": 85
                 }
+            },
+            volume: {
+                "tier": "cold",
+                "free_space": {
+                    "notice_below_bytes": alert.saturating_add(1),
+                    "alert_below_bytes": alert,
+                    "critical_below_bytes": alert - 1
+                },
+                "wear": {
+                    "rated_tbw": 2880,
+                    "service_life_years": 5,
+                    "daily_write_budget_gb": 400,
+                    "percentage_used_notice": 70,
+                    "percentage_used_alert": 85
+                }
             }
         },
-        "scratchpads": { "volume": volume, "root": "${MEMBUS_SCRATCHPAD_ROOT}" }
+        "scratchpads": { "volume": scratch_vol, "root": "${MEMBUS_SCRATCHPAD_ROOT}" }
     })
     .to_string()
 }
@@ -1736,4 +1753,337 @@ fn disk_watermark_cli_uses_built_in_thresholds_only_when_unconfigured() {
         membus_scratchpads::watermark_policy::BUILT_IN_FREE_SPACE.alert_below_bytes
     );
     assert_eq!(advisory.warn_below_bytes, 700_000_000_000);
+}
+
+#[test]
+fn disk_watermark_cli_rejects_producer_forbidden_mutations() {
+    let dir = TempDir::new().unwrap();
+    let volume = volume_name(dir.path());
+    let base: serde_json::Value =
+        serde_json::from_str(&watermark_profile(dir.path(), 1_000_000_000_000)).unwrap();
+    let scratch_vol = base["scratchpads"]["volume"].as_str().unwrap().to_owned();
+
+    type ProfileMutation = (&'static str, fn(&mut serde_json::Value, &str, &str));
+    let mutations: [ProfileMutation; 4] = [
+        ("critical-zero.json", |v, volume, _| {
+            v["volumes"][volume]["free_space"] = serde_json::json!({
+                "notice_below_bytes": 2,
+                "alert_below_bytes": 1,
+                "critical_below_bytes": 0,
+            });
+        }),
+        ("endurance-overrun.json", |v, _, scratch_vol| {
+            v["volumes"][scratch_vol]["wear"]["rated_tbw"] = 1.into();
+        }),
+        ("service-life-over-10.json", |v, _, scratch_vol| {
+            v["volumes"][scratch_vol]["wear"]["service_life_years"] = 11.into();
+        }),
+        ("scratch-alert-below-700gb.json", |v, _, scratch_vol| {
+            v["volumes"][scratch_vol]["free_space"] = serde_json::json!({
+                "notice_below_bytes": 1_000_000_000_000u64,
+                "alert_below_bytes": 2u64,
+                "critical_below_bytes": 1u64,
+            });
+        }),
+    ];
+
+    for (name, mutate) in mutations {
+        let mut mutated = base.clone();
+        mutate(&mut mutated, &volume, &scratch_vol);
+        let path = dir.path().join(name);
+        std::fs::write(&path, mutated.to_string()).unwrap();
+        let flags: [&std::ffi::OsStr; 2] = ["--watermark-config".as_ref(), path.as_os_str()];
+        let out = disk_watermark_cli(dir.path(), &flags, None);
+        assert_eq!(out.status.code(), Some(1), "expected rejection for {name}: {out:?}");
+        assert!(out.stdout.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn replay_after_seal_cross_owner_attribution_and_update_receipt_footprint() {
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+
+    let alice_tok = Token::new("alice-session", "g1");
+    let alice_holder = Holder::Session(alice_tok.clone());
+    core.execute(&Request {
+        op_id: "reg-alice".into(),
+        caller: "alice".into(),
+        action: Action::HolderRegister {
+            token: alice_tok.clone(),
+            registration_ref: "alice-reg".into(),
+        },
+    })
+    .await
+    .unwrap();
+
+    // Cross-owner attachment: mallory creates a document held by alice's open session.
+    let create_req = Request {
+        op_id: "mallory-create".into(),
+        caller: "mallory".into(),
+        action: Action::Create {
+            doc_id: "shared-note".into(),
+            holder: alice_holder.clone(),
+            body_bytes: b"v1".to_vec(),
+        },
+    };
+    let created = core.execute(&create_req).await.unwrap();
+    // Mallory cannot unpin alice's holder.
+    assert_eq!(
+        core.execute(&Request {
+            op_id: "mallory-unpin".into(),
+            caller: "mallory".into(),
+            action: Action::Unpin {
+                doc_id: "shared-note".into(),
+                expected: created.version,
+                holder: alice_holder.clone(),
+                closure_ref: "unauthorized".into(),
+            },
+        })
+        .await,
+        Err(Error::Unauthorized)
+    );
+
+    // Two updates produce two permanent per-document receipts counted in telemetry.
+    let u1_req = Request {
+        op_id: "upd-1".into(),
+        caller: "mallory".into(),
+        action: Action::Update {
+            doc_id: "shared-note".into(),
+            expected: created.version,
+            body_bytes: b"v2-bytes".to_vec(),
+        },
+    };
+    let u1 = core.execute(&u1_req).await.unwrap();
+    let u2 = core
+        .execute(&Request {
+            op_id: "upd-2".into(),
+            caller: "mallory".into(),
+            action: Action::Update {
+                doc_id: "shared-note".into(),
+                expected: u1.version,
+                body_bytes: b"v3-final".to_vec(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let telemetry = session_telemetry(&core, &alice_holder, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(telemetry.scratchpads.len(), 1);
+    let pad = &telemetry.scratchpads[0];
+    assert_eq!(pad.doc_id, "shared-note");
+    assert_eq!(pad.owner_claim, "mallory");
+    assert_eq!(pad.update_receipts, 2);
+    assert_eq!(pad.update_receipt_bytes, 128);
+    assert_eq!(
+        telemetry.footprint.total.bytes,
+        pad.body_bytes + pad.metadata_bytes + pad.update_receipt_bytes
+    );
+
+    // Close alice's holder and seal the document; both Create and Update replays succeed with sealed=true.
+    let hv = core.holder(&alice_tok).await.unwrap().version;
+    core.execute(&Request {
+        op_id: "close-alice".into(),
+        caller: "alice".into(),
+        action: Action::HolderClose {
+            token: alice_tok,
+            expected: hv,
+            closure_ref: "alice-done".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let sealed = core
+        .execute(&Request {
+            op_id: "seal-shared".into(),
+            caller: "reconciler".into(),
+            action: Action::Reconcile {
+                doc_id: "shared-note".into(),
+                expected: u2.version,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(sealed.sealed);
+
+    let replayed_create = core.execute(&create_req).await.unwrap();
+    assert_eq!(replayed_create.version, sealed.version);
+    assert!(replayed_create.sealed);
+    let replayed_u1 = core.execute(&u1_req).await.unwrap();
+    assert_eq!(replayed_u1.version, u1.version);
+    assert!(replayed_u1.sealed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_snapshot_enumeration_succeeds_past_64_and_256_under_unrelated_namespace_writes() {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+    let tok = Token::new("high-degree", "g1");
+    let holder = Holder::Session(tok.clone());
+    core.execute(&req(
+        "reg-high-degree",
+        Action::HolderRegister {
+            token: tok.clone(),
+            registration_ref: "reg".into(),
+        },
+    ))
+    .await
+    .unwrap();
+
+    // 300 held documents spans multiple CLI (64) and telemetry (256) pages.
+    let doc_count = 300usize;
+    let mut expected_ids = BTreeSet::new();
+    for i in 0..doc_count {
+        let doc_id = format!("doc-{i:04}");
+        core.execute(&req(
+            &format!("create-{i:04}"),
+            Action::Create {
+                doc_id: doc_id.clone(),
+                holder: holder.clone(),
+                body_bytes: b"x".to_vec(),
+            },
+        ))
+        .await
+        .unwrap();
+        expected_ids.insert(doc_id);
+    }
+
+    // Background writer continuously advances the global published_seq in an unrelated namespace.
+    let stop = Arc::new(AtomicBool::new(false));
+    let bg_stop = Arc::clone(&stop);
+    let bg_client = Client::connect(&env.endpoint()).await.unwrap();
+    let writer = tokio::spawn(async move {
+        let mut n = 0u64;
+        while !bg_stop.load(Ordering::Relaxed) {
+            let key = format!("noise/{n}");
+            let _ = bg_client
+                .put("unrelated-ns", key.as_bytes(), b"v", Ack::Flush)
+                .await;
+            n += 1;
+        }
+        n
+    });
+
+    // Multi-page enumeration, telemetry, and reclaim plan complete with zero Conflict errors.
+    let all = core.list_all_held_by_holder(&holder).await.unwrap();
+    assert!(!all.truncated);
+    assert!(all.next_cursor.is_none());
+    assert_eq!(all.doc_ids.iter().cloned().collect::<BTreeSet<_>>(), expected_ids);
+
+    let telemetry = session_telemetry(&core, &holder, u64::MAX).await.unwrap();
+    assert_eq!(telemetry.scratchpads.len(), doc_count);
+    let plan = session_reclaim_plan(&core, &holder).await.unwrap();
+    assert_eq!(plan.retained.total.count, doc_count as u64);
+
+    // CLI `scratch held-by` drains all 300 documents in one invocation with truncated=false.
+    let Endpoint::Tcp(address) = env.endpoint() else {
+        panic!("expected tcp endpoint");
+    };
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scratch"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .args([
+            "held-by",
+            "--holder-session",
+            "high-degree",
+            "g1",
+            "--endpoint",
+            &format!("tcp://{address}"),
+            "--contract-digest",
+            &membus_scratchpads::v2_resident::contract_v2_digest(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let page: membus_scratchpads::v2_resident::HeldDocPage =
+        serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!page.truncated);
+    assert!(page.next_cursor.is_none());
+    assert_eq!(
+        page.doc_ids.into_iter().collect::<BTreeSet<_>>(),
+        expected_ids
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let writes = writer.await.unwrap();
+    assert!(writes > 0, "background writer must advance global seq during test");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_contract_v2_and_status_reads_metadata_without_hydrating_body() {
+    use std::process::Command;
+
+    let env = TestEnv::start().await;
+    let core = env.connect().await;
+    let tok = Token::new("stat-holder", "g1");
+    core.execute(&req(
+        "reg-stat",
+        Action::HolderRegister {
+            token: tok.clone(),
+            registration_ref: "reg".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    core.execute(&req(
+        "create-stat",
+        Action::Create {
+            doc_id: "stat-doc".into(),
+            holder: Holder::Session(tok),
+            body_bytes: b"secret-body-bytes".to_vec(),
+        },
+    ))
+    .await
+    .unwrap();
+
+    let mut contract_cmd = Command::new(env!("CARGO_BIN_EXE_scratch"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        contract_cmd.creation_flags(0x0800_0000);
+    }
+    let contract_out = contract_cmd.args(["contract", "--v2"]).output().unwrap();
+    assert!(contract_out.status.success(), "{contract_out:?}");
+    let expected_line = format!(
+        "{} {}",
+        membus_scratchpads::v2_resident::PROTOCOL_V2,
+        membus_scratchpads::v2_resident::contract_v2_digest()
+    );
+    assert_eq!(String::from_utf8_lossy(&contract_out.stdout).trim(), expected_line);
+
+    let Endpoint::Tcp(address) = env.endpoint() else {
+        panic!("expected tcp endpoint");
+    };
+    let mut status_cmd = Command::new(env!("CARGO_BIN_EXE_scratch"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        status_cmd.creation_flags(0x0800_0000);
+    }
+    let status_out = status_cmd
+        .args([
+            "status",
+            "stat-doc",
+            "--endpoint",
+            &format!("tcp://{address}"),
+            "--contract-digest",
+            &membus_scratchpads::v2_resident::contract_v2_digest(),
+        ])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status: membus_scratchpads::v2_resident::DocumentStatus =
+        serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status.snapshot.record.value.doc_id, "stat-doc");
+    assert_eq!(status.snapshot.record.value.body_len, 17);
+    assert!(status.stat.stored_bytes > 0);
 }

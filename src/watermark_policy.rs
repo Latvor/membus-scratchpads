@@ -35,6 +35,9 @@ pub const PINNED_REPOSITORY: &str = "membus-scratchpads";
 /// Largest profile file accepted, in bytes.
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
+/// Maximum accepted wear service life in years, matching the platform profile contract.
+pub const MAX_SERVICE_LIFE_YEARS: u64 = 10;
+
 /// Thresholds used when no profile is configured: notice below 1 TB, alert below 700 GB and
 /// critical below 400 GB of available space (decimal units).
 pub const BUILT_IN_FREE_SPACE: FreeSpaceThresholds = FreeSpaceThresholds {
@@ -52,22 +55,23 @@ pub struct FreeSpaceThresholds {
 }
 
 impl FreeSpaceThresholds {
-    /// Notice, alert and critical must strictly decrease, so no level hides another.
+    /// Notice, alert and critical must strictly decrease and stay strictly positive.
     pub fn validate(&self) -> Result<()> {
         if self.notice_below_bytes > self.alert_below_bytes
             && self.alert_below_bytes > self.critical_below_bytes
+            && self.critical_below_bytes >= 1
         {
             Ok(())
         } else {
             Err(Error::Invalid(format!(
-                "free_space thresholds must satisfy notice ({}) > alert ({}) > critical ({})",
+                "free_space thresholds must satisfy notice ({}) > alert ({}) > critical ({}) >= 1",
                 self.notice_below_bytes, self.alert_below_bytes, self.critical_below_bytes
             )))
         }
     }
 }
 
-/// Endurance budget of one volume. Validated for consistency; scratchpads do not act on it.
+/// Endurance budget of one volume. Validated for consistency against the platform contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WearBudget {
     pub rated_tbw: u64,
@@ -84,6 +88,21 @@ impl WearBudget {
                 "wear rated_tbw, service_life_years and daily_write_budget_gb must be positive"
                     .into(),
             ));
+        }
+        if self.service_life_years > MAX_SERVICE_LIFE_YEARS {
+            return Err(Error::Invalid(format!(
+                "wear service_life_years ({}) exceeds maximum ({MAX_SERVICE_LIFE_YEARS})",
+                self.service_life_years
+            )));
+        }
+        let projected_gb =
+            u128::from(self.daily_write_budget_gb) * 365 * u128::from(self.service_life_years);
+        let rated_gb = u128::from(self.rated_tbw) * 1000;
+        if projected_gb > rated_gb {
+            return Err(Error::Invalid(format!(
+                "wear daily_write_budget_gb ({}) over {} years ({projected_gb} GB) exceeds rated endurance ({rated_gb} GB)",
+                self.daily_write_budget_gb, self.service_life_years
+            )));
         }
         if !(0 < self.percentage_used_notice
             && self.percentage_used_notice < self.percentage_used_alert
@@ -173,10 +192,18 @@ impl StorageWatermarks {
             volume.free_space.validate().map_err(context)?;
             volume.wear.validate().map_err(context)?;
         }
-        if !self.volumes.contains_key(&self.scratchpads.volume) {
+        let Some(scratch_volume) = self.volumes.get(&self.scratchpads.volume) else {
             return Err(Error::Invalid(format!(
                 "scratchpads volume {:?} is not a listed volume",
                 self.scratchpads.volume
+            )));
+        };
+        if scratch_volume.free_space.alert_below_bytes < BUILT_IN_FREE_SPACE.alert_below_bytes {
+            return Err(Error::Invalid(format!(
+                "scratchpads volume {:?} alert_below_bytes ({}) must be at least {} bytes",
+                self.scratchpads.volume,
+                scratch_volume.free_space.alert_below_bytes,
+                BUILT_IN_FREE_SPACE.alert_below_bytes
             )));
         }
         if self.scratchpads.root.trim().is_empty() {
@@ -473,7 +500,7 @@ mod tests {
         let path = write(
             &dir,
             "watermarks.json",
-            profile_json(650_000_000_000, 900_000_000_000).as_bytes(),
+            profile_json(750_000_000_000, 900_000_000_000).as_bytes(),
         );
         let policy = WatermarkPolicy::load(&path).unwrap();
         assert_eq!(policy.source(), &WatermarkSource::Config(path.clone()));
@@ -487,16 +514,16 @@ mod tests {
         );
         assert_eq!(
             policy.thresholds_for_volume(Some("D")).alert_below_bytes,
-            650_000_000_000
+            750_000_000_000
         );
         // Unlisted or unnamed volumes get the scratchpads volume's thresholds.
         assert_eq!(
             policy.thresholds_for_volume(Some("Q")).alert_below_bytes,
-            650_000_000_000
+            750_000_000_000
         );
         assert_eq!(
             policy.thresholds_for_volume(None).alert_below_bytes,
-            650_000_000_000
+            750_000_000_000
         );
     }
 
@@ -505,15 +532,17 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let mut value = valid();
         let letter = drive_letter(dir.path()).unwrap_or_else(|| "D".into());
+        let scratch_vol = if letter == "Z" { "Y" } else { "Z" };
         let volumes = value["volumes"].as_object_mut().unwrap();
-        let mut entry = volumes["E"].clone();
-        entry["free_space"] = serde_json::json!({
+        let scratch_entry = volumes["D"].clone();
+        let mut measured = volumes["E"].clone();
+        measured["free_space"] = serde_json::json!({
             "notice_below_bytes": 30, "alert_below_bytes": 20, "critical_below_bytes": 10
         });
-        volumes.remove("E");
-        volumes.remove("D");
-        volumes.insert(letter.clone(), entry);
-        value["scratchpads"]["volume"] = serde_json::json!(letter);
+        volumes.clear();
+        volumes.insert(scratch_vol.into(), scratch_entry);
+        volumes.insert(letter.clone(), measured);
+        value["scratchpads"]["volume"] = serde_json::json!(scratch_vol);
         let path = write(&dir, "w.json", value.to_string().as_bytes());
         let policy = WatermarkPolicy::load(&path).unwrap();
         assert_eq!(policy.warn_below_bytes(dir.path()), 20);
@@ -535,7 +564,7 @@ mod tests {
         let chosen = write(
             &dir,
             "chosen.json",
-            profile_json(600_000_000_000, 800_000_000_000).as_bytes(),
+            profile_json(750_000_000_000, 800_000_000_000).as_bytes(),
         );
         let broken = write(&dir, "broken.json", b"{");
         let policy =
@@ -543,7 +572,7 @@ mod tests {
         assert_eq!(policy.source(), &WatermarkSource::Config(chosen));
         assert_eq!(
             policy.thresholds_for_volume(Some("D")).alert_below_bytes,
-            600_000_000_000
+            750_000_000_000
         );
     }
 
@@ -553,13 +582,13 @@ mod tests {
         let path = write(
             &dir,
             "env.json",
-            profile_json(600_000_000_000, 750_000_000_000).as_bytes(),
+            profile_json(750_000_000_000, 850_000_000_000).as_bytes(),
         );
         let policy = WatermarkPolicy::resolve(None, Some(path.clone().into_os_string())).unwrap();
         assert_eq!(policy.source(), &WatermarkSource::Config(path));
         assert_eq!(
             policy.thresholds_for_volume(Some("E")).alert_below_bytes,
-            750_000_000_000
+            850_000_000_000
         );
     }
 
@@ -632,7 +661,16 @@ mod tests {
         rejects(&set(700, 700, 400));
         rejects(&set(0, 0, 0));
         StorageWatermarks::parse(set(3, 2, 1).to_string().as_bytes()).unwrap();
-        StorageWatermarks::parse(set(2, 1, 0).to_string().as_bytes()).unwrap();
+        rejects(&set(2, 1, 0));
+
+        // Scratchpads volume alert must never drop below the 700 GB floor.
+        let mut low_scratch = valid();
+        low_scratch["volumes"]["D"]["free_space"] = serde_json::json!({
+            "notice_below_bytes": 1_000_000_000_000u64,
+            "alert_below_bytes": 699_999_999_999u64,
+            "critical_below_bytes": 400_000_000_000u64,
+        });
+        assert!(rejects(&low_scratch).contains("at least 700000000000 bytes"));
     }
 
     #[test]
@@ -712,8 +750,11 @@ mod tests {
             value
         };
         rejects(&set("rated_tbw", 0));
+        rejects(&set("rated_tbw", 1));
         rejects(&set("service_life_years", 0));
+        rejects(&set("service_life_years", 11));
         rejects(&set("daily_write_budget_gb", 0));
+        rejects(&set("daily_write_budget_gb", 1400));
         rejects(&set("percentage_used_notice", 0));
         rejects(&set("percentage_used_notice", 85));
         rejects(&set("percentage_used_alert", 101));

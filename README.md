@@ -33,9 +33,12 @@ Thresholds come from the platform's `oulipoly-membus-storage-watermarks/1` profi
   `MEMBUS_STORAGE_WATERMARKS` environment variable does.
 - A named profile must be readable and valid, or the command fails. The whole
   profile is rejected for an unknown format, a release pin that is not this
-  repository, notice/alert/critical thresholds that do not strictly decrease,
-  inconsistent wear budgets, duplicate volumes, or a scratchpads volume that is
-  not listed. Fields this crate does not read are accepted.
+  repository, notice/alert/critical thresholds that do not strictly decrease
+  above zero (`notice > alert > critical >= 1`), inconsistent wear budgets
+  (`service_life_years` above 10, `daily_write_budget_gb * 365 * service_life_years > rated_tbw * 1000`,
+  or invalid percentage bands), duplicate volumes, a scratchpads volume that is
+  not listed, or a scratchpads-volume alert below 700 GB. Fields this crate does
+  not read are accepted.
 - A path is matched to a volume by drive letter. Paths on unlisted volumes, and
   hosts without drive letters, use the scratchpads volume's thresholds.
 - Only when no profile is named do the built-in thresholds apply: notice below
@@ -111,32 +114,41 @@ run locks and directories are never removed. The receipt counts each of them.
 
 ### Selection, volume guard and report
 
-Candidates are ordered by eligibility time, run hash and artifact ID. The shortest
-prefix whose measured file bytes cover the deficit to `--target-free-bytes` (default:
-the scratch root volume's alert threshold, see [Watermark thresholds](#watermark-thresholds))
-is selected. Nothing is selected when the volume already meets the
-target. `--require-volume PATH` refuses before any read or removal unless the scratch
-root is on the same volume (drive or share on Windows, device elsewhere) as `PATH`.
-Execution re-checks each payload under its run lock, removes it and stops at the first
-error.
+Candidates are ordered by eligibility time, run hash and artifact ID. A dry run
+selects the shortest prefix whose measured file bytes cover the deficit to
+`--target-free-bytes` (default: the scratch root volume's alert threshold, see
+[Watermark thresholds](#watermark-thresholds)). Nothing is selected when the
+volume already meets the target. `--require-volume PATH` refuses before any read
+or removal unless the scratch root is on the same volume (drive or share on
+Windows, device elsewhere) as `PATH`. Execution re-checks each candidate under
+its run lock, continues past `changed` or `contended` skips down the ordered
+candidates until the deficit is covered or candidates run out, and stops at the
+first error. When eligible payloads covered the deficit at survey time but skips
+left it uncovered, the receipt reports `target_short_by_skips` (never
+`target_unreachable`).
 
 The collector waits at most five seconds for each run lock (`ScratchGc::with_lock_wait`
 changes the bound). A run whose lock another holder keeps for the whole wait is never
 classified, selected or removed. Its hash is listed in `contended_runs` and the survey
 moves on to the other runs. A payload whose run lock stays held at removal is left in
-place and counted in `skipped.contended`. A later collection classifies the run again. A
-reclamation audit whose dry run lists a contended run fails its `no_run_lock_contended`
-check.
+place, its run is appended once to `contended_runs`, and it is counted in
+`skipped.contended`. A later collection classifies the run again. A reclamation audit
+whose dry run lists a contended run fails its `no_run_lock_contended` check.
 
 The JSON report has a fixed field order. It gives run counts by standing, the owner's
 sessions (`active`, `idle`, `closed`, `unknown`) and `protected_live_sessions`. It gives
 `reclaimable` and `selected` totals per category in exact bytes and exact decimal GB
 strings, files removed, bytes reclaimed, budget released, skipped counts per class
 (including `live_session` and `contended`), the contended runs and pre- and
-post-collection free space. It reports the free-
-space change both as projected from the reclaimed bytes and as measured on the volume.
-Execution receipts are stored in Membus under `scratch-gc/v1/`. A replay of the same
-operation ID returns the stored receipt.
+post-collection free space. It reports the free-space change both as projected from the
+reclaimed bytes and as measured on the volume. Execution receipts are stored in Membus
+under `scratch-gc/v1/`. While an execution is live under an exclusive Membus lease for
+its operation ID, a concurrent call with the same operation ID fails with
+`PendingConflict` without surveying. Removals and durable orphan budget releases are
+checkpointed to the `Started` record; if an execution crashes and its lease expires, a
+replay adopts the checkpointed removals and finishes the collection so the stored
+`Finished` receipt accounts for every removal under that operation ID. A replay after
+completion returns the stored receipt.
 
 ## Architecture
 
@@ -158,18 +170,32 @@ Built directly on the `membus` v2 revision pinned in `Cargo.toml`:
   tamper or missing blobs. A body flush precedes the guarded metadata commit.
   A losing metadata write can leave a CAS body resident and its attempt charged.
   The pinned Membus API provides no reference-aware reclamation for these bodies.
-- **Durable Update Replay:** New updates store a digest-only receipt alongside
-  the document and its index changes in the same transaction. Replaying the
-  same document, operation ID, and payload returns the original version even
-  after another update. New updates use one new-key allowance for the receipt.
-  Records written before receipt support retain their last-operation replay.
+- **Holder Attachment & Authorization:** Cross-owner holder attachment is permitted on
+  `Create` and `Pin` so a document owner can retain a scratchpad on behalf of another
+  session or sharing alias; only the holder's own `owner_claim` / `owner_scope` may
+  `Unpin` or close the hold. `disk_telemetry::HeldScratchpad` records each document's
+  `owner_claim` so footprint attribution identifies foreign attachments explicitly.
+- **Durable Update Replay & Retention:** New updates store a digest-only receipt under
+  `update/<sha256(doc_id)>/<sha256(op_id)>` alongside the document and its index changes
+  in the same transaction. Replaying the same document, operation ID, and payload returns
+  the original version even after another update or seal. Update receipts are retained
+  permanently as replay evidence (like sealed document records and GC receipts), use one
+  new-key allowance per update, and are counted in `disk_telemetry` footprints and
+  `reclaim_audit` live-session footprints. Records written before per-document receipt
+  keys retain their legacy receipt and last-operation replay.
 - **Reverse Holder-to-Document Edges (`idx_edge`):**
   Every `Create`, `Update`, `Pin`, `Unpin`, and `Reconcile` atomically maintains
   bidirectional `holder --holds--> doc` (and `session --binds--> alias`) graph edges
-  in `idx_edge("holder_doc")`, enabling O(degree) `list_held_by_holder` enumeration
-  when a holder closes. The holder and alias page cursors are opaque and bound
-  to the snapshot sequence and query. On `Error::Conflict`, discard the prior
-  pages and restart enumeration without a cursor.
+  in `idx_edge("holder_doc")`, enabling O(degree) enumeration when a holder closes.
+  `list_all_held_by_holder`, `list_all_aliases_for_session`, `open_read_snapshot`,
+  `disk_telemetry`, and `scratch held-by` drain every page under one server-pinned
+  MVCC snapshot so unrelated namespace writes never conflict. Standalone page calls
+  (`list_held_by_holder` / `list_aliases_for_session`) remain available with opaque
+  snapshot-bound cursors.
+- **Resident Contract:** See [the frozen v2 resident contract](docs/V2-RESIDENT-CONTRACT.json),
+  printed by `scratch contract --v2` with exact SHA-256
+  `c36bcfb1e0820b38c95239f0643dbc01894f2604d74beebff0b68b4f5a2f4edd`. The CLI accepts
+  this digest and retains the frozen v1 digest below as a compatibility token.
 
 ### Pure Offline `Core<B: Backend>` (`membus.scratchpads/1`)
 

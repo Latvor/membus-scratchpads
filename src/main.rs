@@ -4,7 +4,9 @@ use membus_scratchpads::{
     reclaim_audit::ReclaimAudit,
     run_artifacts::{ArtifactRun, RunPolicy},
     scratch_gc::{GcOutcome, GcPolicy, ScratchGc},
-    v2_resident::{ScratchpadsV2, MAX_BODY_V2},
+    v2_resident::{
+        contract_v2_digest, DocumentStatus, ScratchpadsV2, MAX_BODY_V2, PROTOCOL_V2,
+    },
     watermark_policy::WatermarkPolicy,
     *,
 };
@@ -14,8 +16,9 @@ use std::path::{Path, PathBuf};
 
 type Options = BTreeMap<String, Vec<String>>;
 
-const HELP: &str = "scratch contract\nscratch get|status DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch held-by --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nExplicit owner-closure witness only: no TTL auto-expiry or automatic deletion of unsealed holds.
-scratch footprint|reclaim-plan --holder-session ID GENERATION | --holder-alias ID GENERATION [--idle-after-ms N] --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256
+const HELP: &str = "scratch contract [--v2]\nscratch get DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch status DOC --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch held-by --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256\nscratch create --id DOC --holder-session ID GENERATION --text-file FILE [common flags]\nscratch update|pin|unpin|reconcile DOC --expected KVREV [common flags]\nscratch holder register|close ID GENERATION [common flags]\nscratch alias create|bind|unbind|close|reconcile ID GENERATION [common flags]\nMutations require --caller CLAIM --op-id ID, expected revisions for existing records, and explicit --growth-bytes N --closure-bytes N --new-keys N for an owned isolated pilot.\nClose/unpin/unbind require --closure-ref REF. Holder register requires --registration-ref REF.\nAlias create requires --bound-session ID GENERATION; bind/unbind require --session ID GENERATION.\nExplicit owner-closure witness only: no TTL auto-expiry or automatic deletion of unsealed holds.
+scratch footprint --holder-session ID GENERATION | --holder-alias ID GENERATION [--idle-after-ms N] --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256
+scratch reclaim-plan --holder-session ID GENERATION | --holder-alias ID GENERATION --pipe PIPE|--endpoint tcp://HOST:PORT --contract-digest SHA256
 scratch disk-watermark --path DIR [--warn-free-bytes N | --watermark-config FILE]
 Footprints and reclaim plans only read. Idle-unfinished scratchpads are retained and are never reclaim candidates.
 The watermark warns below the alert threshold of the volume holding the path and never deletes anything.
@@ -94,8 +97,13 @@ enum CliError {
 
 enum Command {
     Contract,
+    ContractV2,
     Help,
     Get {
+        endpoint: membus::Endpoint,
+        doc_id: String,
+    },
+    Status {
         endpoint: membus::Endpoint,
         doc_id: String,
     },
@@ -847,6 +855,9 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
     if args.len() == 1 && args[0] == "contract" {
         return Ok(Command::Contract);
     }
+    if args.len() == 2 && args[0] == "contract" && args[1] == "--v2" {
+        return Ok(Command::ContractV2);
+    }
     if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
         return Ok(Command::Help);
     }
@@ -865,7 +876,7 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
         });
     }
     let selected = flag(&options, "contract-digest")?.to_string();
-    if selected != contract_digest() {
+    if selected != contract_v2_digest() && selected != contract_digest() {
         return Err("incompatible contract digest".into());
     }
     let endpoint = parse_endpoint(&options)?;
@@ -882,10 +893,18 @@ fn parse_cli(args: &[String]) -> std::result::Result<Command, String> {
     ];
     match verb.as_str() {
         "artifact" => return parse_artifact(&positional, &options, endpoint),
-        "get" | "status" => {
+        "get" => {
             check_positionals(&positional, 2)?;
             check_allowed_flags(&options, READ_FLAGS)?;
             return Ok(Command::Get {
+                endpoint,
+                doc_id: positional[1].clone(),
+            });
+        }
+        "status" => {
+            check_positionals(&positional, 2)?;
+            check_allowed_flags(&options, READ_FLAGS)?;
+            return Ok(Command::Status {
                 endpoint,
                 doc_id: positional[1].clone(),
             });
@@ -1027,48 +1046,24 @@ fn run() -> std::result::Result<(), CliError> {
             println!("{} {}", PROTOCOL, contract_digest());
             Ok(())
         }
+        Command::ContractV2 => {
+            println!("{} {}", PROTOCOL_V2, contract_v2_digest());
+            Ok(())
+        }
         Command::Help => {
             println!("{HELP}\n{ARTIFACT_HELP}");
             Ok(())
         }
-        Command::Get { endpoint, doc_id } => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| CliError::Runtime(e.to_string()))?;
-            let output = rt.block_on(async move {
-                let client = membus::Client::connect(&endpoint)
-                    .await
-                    .map_err(|e| CliError::Runtime(e.to_string()))?;
-                let core = ScratchpadsV2::with_default_namespace(client, Capacity::default());
-                let doc = core
-                    .get_document_with_body(&doc_id)
-                    .await
-                    .map_err(|e| CliError::Runtime(e.to_string()))?;
-                serde_json::to_string(&doc).map_err(|e| CliError::Runtime(e.to_string()))
-            })?;
-            println!("{output}");
-            Ok(())
-        }
-        Command::HeldBy { endpoint, holder } => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| CliError::Runtime(e.to_string()))?;
-            let output = rt.block_on(async move {
-                let client = membus::Client::connect(&endpoint)
-                    .await
-                    .map_err(|e| CliError::Runtime(e.to_string()))?;
-                let core = ScratchpadsV2::with_default_namespace(client, Capacity::default());
-                let page = core
-                    .list_held_by_holder(&holder, None, 0)
-                    .await
-                    .map_err(|e| CliError::Runtime(e.to_string()))?;
-                serde_json::to_string(&page).map_err(|e| CliError::Runtime(e.to_string()))
-            })?;
-            println!("{output}");
-            Ok(())
-        }
+        Command::Get { endpoint, doc_id } => read_resident(endpoint, async |core| {
+            core.get_document_with_body(&doc_id).await
+        }),
+        Command::Status { endpoint, doc_id } => read_resident(endpoint, async |core| {
+            let (snapshot, stat) = core.document_stat(&doc_id).await?;
+            Ok(DocumentStatus { snapshot, stat })
+        }),
+        Command::HeldBy { endpoint, holder } => read_resident(endpoint, async |core| {
+            core.list_all_held_by_holder(&holder).await
+        }),
         Command::Mutate {
             endpoint,
             capacity,
@@ -1452,5 +1447,59 @@ mod cli_tests {
                 "--endpoint must reject '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn accepts_v2_contract_digest_splits_status_and_aligns_help_with_reclaim_plan_flags() {
+        let v2 = contract_v2_digest();
+        let v1 = contract_digest();
+        assert!(matches!(parse_cli(&s(&["contract"])), Ok(Command::Contract)));
+        assert!(matches!(
+            parse_cli(&s(&["contract", "--v2"])),
+            Ok(Command::ContractV2)
+        ));
+        assert!(matches!(
+            parse_cli(&s(&[
+                "status",
+                "doc1",
+                "--pipe",
+                r"\\.\pipe\never",
+                "--contract-digest",
+                &v2,
+            ])),
+            Ok(Command::Status { .. })
+        ));
+        assert!(matches!(
+            parse_cli(&s(&[
+                "get",
+                "doc1",
+                "--pipe",
+                r"\\.\pipe\never",
+                "--contract-digest",
+                &v1,
+            ])),
+            Ok(Command::Get { .. })
+        ));
+        assert!(parse_cli(&s(&[
+            "reclaim-plan",
+            "--holder-session",
+            "s",
+            "g",
+            "--idle-after-ms",
+            "0",
+            "--pipe",
+            r"\\.\pipe\never",
+            "--contract-digest",
+            &v2,
+        ]))
+        .is_err());
+        let reclaim_help_line = HELP
+            .lines()
+            .find(|line| line.starts_with("scratch reclaim-plan"))
+            .expect("reclaim-plan help line");
+        assert!(
+            !reclaim_help_line.contains("--idle-after-ms"),
+            "HELP must not advertise --idle-after-ms on reclaim-plan: {reclaim_help_line}"
+        );
     }
 }

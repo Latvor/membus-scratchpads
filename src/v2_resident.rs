@@ -22,9 +22,9 @@
 //!   never unsealed holds.
 
 use membus::{
-    Ack, Client, ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations, IndexedMutation,
-    MembusError, MutationOp, NeighborPage, NeighborQueryOptions, ScanOptions, StoredRecord,
-    VersionGuard, WriteMutation,
+    Ack, Client, ClientSnapshot, ExpectedVersion, GraphDirection, GraphEdgeEntry, GraphEdgeRecord,
+    IndexMutations, IndexedMutation, MembusError, MutationOp, NeighborPage, NeighborQueryOptions,
+    ScanOptions, StoredRecord, VersionGuard, WriteMutation,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,21 @@ tokio::task_local! {
 
 /// Wire/storage protocol identifier for `membus` v2 scratchpad records.
 pub const PROTOCOL_V2: &str = "membus.scratchpads/2";
+
+/// Frozen `membus.scratchpads/2` resident and CLI contract document.
+pub const CONTRACT_V2: &[u8] = include_bytes!("../docs/V2-RESIDENT-CONTRACT.json");
+
+/// Exact SHA-256 hex digest of [`CONTRACT_V2`].
+pub const CONTRACT_V2_SHA256: &str =
+    "c36bcfb1e0820b38c95239f0643dbc01894f2604d74beebff0b68b4f5a2f4edd";
+
+/// Compute the SHA-256 hex digest of [`CONTRACT_V2`].
+pub fn contract_v2_digest() -> String {
+    digest(CONTRACT_V2)
+}
+
+/// Key prefix of durable update replay receipts (`update/<sha256(doc_id)>/<sha256(op_id)>`).
+pub const UPDATE_RECEIPT_PREFIX: &str = "update/";
 
 /// Default membus namespace for scratchpad records and CAS blobs.
 pub const DEFAULT_NAMESPACE: &str = "scratch";
@@ -237,6 +252,13 @@ pub struct StoredStat {
     pub written_at_ms: u64,
 }
 
+/// Metadata-only document view paired with its stored size and write time (no `CF_BLOB` read).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentStatus {
+    pub snapshot: Snapshot<DocumentV2>,
+    pub stat: StoredStat,
+}
+
 /// Hydrated v2 document metadata paired with its verified raw binary body (if unsealed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentBody {
@@ -262,6 +284,120 @@ pub struct BoundAliasPage {
     pub snapshot_seq: u64,
 }
 
+/// Server-pinned MVCC read snapshot for multi-page holder and alias enumeration at one cut.
+pub struct ScratchpadsSnapshot {
+    namespace: String,
+    snap: ClientSnapshot,
+}
+
+impl ScratchpadsSnapshot {
+    pub fn snapshot_seq(&self) -> u64 {
+        self.snap.snapshot_seq()
+    }
+
+    pub async fn list_held_by_holder_page(
+        &self,
+        holder: &Holder,
+        after_cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<HeldDocPage> {
+        let node = holder_node_id(holder)?;
+        let page = self
+            .query_page(&node, REL_HOLDS, after_cursor, limit)
+            .await?;
+        let doc_ids = decode_held_doc_edges(page.edges)?;
+        Ok(HeldDocPage {
+            doc_ids,
+            next_cursor: page.next_cursor,
+            truncated: page.truncated,
+            snapshot_seq: page.snapshot_seq,
+        })
+    }
+
+    pub async fn list_aliases_for_session_page(
+        &self,
+        session: &Token,
+        after_cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<BoundAliasPage> {
+        let node = session.key("holder")?.into_bytes();
+        let page = self
+            .query_page(&node, REL_BINDS, after_cursor, limit)
+            .await?;
+        let aliases = decode_bound_alias_edges(page.edges)?;
+        Ok(BoundAliasPage {
+            aliases,
+            next_cursor: page.next_cursor,
+            truncated: page.truncated,
+            snapshot_seq: page.snapshot_seq,
+        })
+    }
+
+    async fn query_page(
+        &self,
+        node: &[u8],
+        relation: &[u8],
+        after_cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<NeighborPage> {
+        let page = self
+            .snap
+            .query_neighbors(
+                &self.namespace,
+                IDX_HOLDER_DOC,
+                node,
+                NeighborQueryOptions {
+                    direction: GraphDirection::Out,
+                    rel_filter: Some(relation.to_vec()),
+                    after_cursor,
+                    limit: clamp_neighbor_limit(limit),
+                },
+            )
+            .await
+            .map_err(map_membus_err)?;
+        if page.truncated && page.next_cursor.is_none() {
+            return Err(Error::Corrupt);
+        }
+        Ok(page)
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.snap.close().await.map_err(map_membus_err)
+    }
+}
+
+fn clamp_neighbor_limit(limit: usize) -> usize {
+    if limit == 0 {
+        DEFAULT_NEIGHBOR_LIMIT
+    } else {
+        limit.min(MAX_NEIGHBOR_LIMIT)
+    }
+}
+
+fn decode_held_doc_edges(edges: Vec<GraphEdgeRecord>) -> Result<Vec<String>> {
+    let mut doc_ids = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let doc_id = String::from_utf8(edge.meta).map_err(|_| Error::Corrupt)?;
+        if edge.dst_id != doc_node_id(&doc_id)? {
+            return Err(Error::Corrupt);
+        }
+        doc_ids.push(doc_id);
+    }
+    Ok(doc_ids)
+}
+
+fn decode_bound_alias_edges(edges: Vec<GraphEdgeRecord>) -> Result<Vec<Token>> {
+    let mut aliases = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let tok: Token = serde_json::from_slice(&edge.meta).map_err(|_| Error::Corrupt)?;
+        if edge.dst_id != tok.key("alias")?.into_bytes() {
+            return Err(Error::Corrupt);
+        }
+        aliases.push(tok);
+    }
+    Ok(aliases)
+}
+
 /// Encode the canonical graph node ID for a [`Holder`] (`holder/...` or `alias/...`).
 pub fn holder_node_id(holder: &Holder) -> Result<Vec<u8>> {
     holder.validate()?;
@@ -274,6 +410,27 @@ pub fn holder_node_id(holder: &Holder) -> Result<Vec<u8>> {
 /// Encode the canonical graph node ID for a document (`doc/...`).
 pub fn doc_node_id(doc_id: &str) -> Result<Vec<u8>> {
     Ok(document_key(doc_id)?.into_bytes())
+}
+
+/// Key prefix covering every per-document durable update receipt for `doc_id`.
+pub fn update_receipt_prefix(doc_id: &str) -> Result<Vec<u8>> {
+    identifier(doc_id)?;
+    Ok(format!("{UPDATE_RECEIPT_PREFIX}{}/", digest(doc_id.as_bytes())).into_bytes())
+}
+
+fn update_receipt_key(doc_id: &str, op_id: &str) -> Result<Vec<u8>> {
+    identifier(doc_id)?;
+    identifier(op_id)?;
+    Ok(format!(
+        "{UPDATE_RECEIPT_PREFIX}{}/{}",
+        digest(doc_id.as_bytes()),
+        digest(op_id.as_bytes())
+    )
+    .into_bytes())
+}
+
+fn legacy_update_receipt_key(doc_id: &str, op_id: &str) -> Result<Vec<u8>> {
+    Ok(format!("{UPDATE_RECEIPT_PREFIX}{}", digest(&json(&(doc_id, op_id))?)).into_bytes())
 }
 
 fn map_membus_err(err: MembusError) -> Error {
@@ -583,14 +740,51 @@ impl ScratchpadsV2 {
 
     /// Read a registered session holder record.
     pub async fn holder(&self, token: &Token) -> Result<Snapshot<SessionHolder>> {
-        let s: Snapshot<SessionHolder> = self
-            .load(&token.key("holder")?, "holder")
+        Ok(self.holder_with_stat(token).await?.0)
+    }
+
+    /// Read a registered session holder record together with its stored size and write time.
+    pub async fn holder_with_stat(
+        &self,
+        token: &Token,
+    ) -> Result<(Snapshot<SessionHolder>, StoredStat)> {
+        let (s, stat): (Snapshot<SessionHolder>, _) = self
+            .load_stat(&token.key("holder")?, "holder")
             .await?
             .ok_or(Error::UnknownHolder)?;
         if s.record.value.token != *token {
             return Err(Error::Corrupt);
         }
-        Ok(s)
+        Ok((s, stat))
+    }
+
+    /// Count and exact stored byte total of durable per-document update receipts for `doc_id`.
+    /// Update receipts are retained permanently as replay evidence (even after seal).
+    pub async fn update_receipt_stats(&self, doc_id: &str) -> Result<(u64, u64)> {
+        let prefix = update_receipt_prefix(doc_id)?;
+        let mut options = ScanOptions::default();
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        loop {
+            let page = self
+                .client
+                .scan_prefix(&self.namespace, &prefix, options.clone(), None)
+                .await
+                .map_err(map_membus_err)?;
+            for row in &page.records {
+                count = count.checked_add(1).ok_or(Error::Corrupt)?;
+                bytes = bytes
+                    .checked_add(row.value.len() as u64)
+                    .ok_or(Error::Corrupt)?;
+            }
+            match page.next_cursor {
+                Some(cursor) if options.after_key.as_ref().is_none_or(|old| cursor > *old) => {
+                    options.after_key = Some(cursor);
+                }
+                None if !page.truncated => return Ok((count, bytes)),
+                _ => return Err(Error::Corrupt),
+            }
+        }
     }
 
     /// Read a registered sharing alias record.
@@ -605,8 +799,90 @@ impl ScratchpadsV2 {
         Ok(s)
     }
 
+    /// Open a server-pinned MVCC read snapshot for multi-page enumeration at a single exact cut.
+    ///
+    /// Writes to unrelated namespaces (or even to this namespace) never invalidate pages read
+    /// from the same [`ScratchpadsSnapshot`].
+    pub async fn open_read_snapshot(&self) -> Result<ScratchpadsSnapshot> {
+        let snap = self.client.open_snapshot().await.map_err(map_membus_err)?;
+        Ok(ScratchpadsSnapshot {
+            namespace: self.namespace.clone(),
+            snap,
+        })
+    }
+
+    /// Drain every unsealed document held by `holder` under one server-pinned MVCC snapshot.
+    ///
+    /// Never conflicts with concurrent writes to unrelated (or the same) namespaces and refuses
+    /// a truncated page with no cursor as [`Error::Corrupt`].
+    pub async fn list_all_held_by_holder(&self, holder: &Holder) -> Result<HeldDocPage> {
+        let snap = self.open_read_snapshot().await?;
+        let snapshot_seq = snap.snapshot_seq();
+        let result = async {
+            let mut doc_ids = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = snap
+                    .list_held_by_holder_page(holder, cursor.clone(), MAX_NEIGHBOR_LIMIT)
+                    .await?;
+                doc_ids.extend(page.doc_ids);
+                match page.next_cursor {
+                    Some(next) if cursor.as_ref().is_none_or(|old| next != *old) => {
+                        cursor = Some(next);
+                    }
+                    None if !page.truncated => {
+                        return Ok(HeldDocPage {
+                            doc_ids,
+                            next_cursor: None,
+                            truncated: false,
+                            snapshot_seq,
+                        });
+                    }
+                    _ => return Err(Error::Corrupt),
+                }
+            }
+        }
+        .await;
+        let _ = snap.close().await;
+        result
+    }
+
+    /// Drain every active sharing alias bound to `session` under one server-pinned MVCC snapshot.
+    pub async fn list_all_aliases_for_session(&self, session: &Token) -> Result<BoundAliasPage> {
+        let snap = self.open_read_snapshot().await?;
+        let snapshot_seq = snap.snapshot_seq();
+        let result = async {
+            let mut aliases = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = snap
+                    .list_aliases_for_session_page(session, cursor.clone(), MAX_NEIGHBOR_LIMIT)
+                    .await?;
+                aliases.extend(page.aliases);
+                match page.next_cursor {
+                    Some(next) if cursor.as_ref().is_none_or(|old| next != *old) => {
+                        cursor = Some(next);
+                    }
+                    None if !page.truncated => {
+                        return Ok(BoundAliasPage {
+                            aliases,
+                            next_cursor: None,
+                            truncated: false,
+                            snapshot_seq,
+                        });
+                    }
+                    _ => return Err(Error::Corrupt),
+                }
+            }
+        }
+        .await;
+        let _ = snap.close().await;
+        result
+    }
+
     /// O(degree) enumeration of all unsealed documents currently held by `holder` via `idx_edge`.
-    /// On `Error::Conflict`, discard prior pages and restart with no cursor.
+    /// On `Error::Conflict`, discard prior pages and restart with no cursor, or use
+    /// [`Self::list_all_held_by_holder`] / [`Self::open_read_snapshot`] for single-cut paging.
     pub async fn list_held_by_holder(
         &self,
         holder: &Holder,
@@ -618,14 +894,7 @@ impl ScratchpadsV2 {
             .neighbor_page(&node, REL_HOLDS, after_cursor, limit)
             .await?;
 
-        let mut doc_ids = Vec::with_capacity(page.edges.len());
-        for edge in page.edges {
-            let doc_id = String::from_utf8(edge.meta).map_err(|_| Error::Corrupt)?;
-            if edge.dst_id != doc_node_id(&doc_id)? {
-                return Err(Error::Corrupt);
-            }
-            doc_ids.push(doc_id);
-        }
+        let doc_ids = decode_held_doc_edges(page.edges)?;
         Ok(HeldDocPage {
             doc_ids,
             next_cursor: page.next_cursor,
@@ -635,7 +904,8 @@ impl ScratchpadsV2 {
     }
 
     /// O(degree) enumeration of all active sharing aliases bound to a session `token` via `idx_edge`.
-    /// On `Error::Conflict`, discard prior pages and restart with no cursor.
+    /// On `Error::Conflict`, discard prior pages and restart with no cursor, or use
+    /// [`Self::list_all_aliases_for_session`] / [`Self::open_read_snapshot`] for single-cut paging.
     pub async fn list_aliases_for_session(
         &self,
         session: &Token,
@@ -646,14 +916,7 @@ impl ScratchpadsV2 {
         let page = self
             .neighbor_page(&node, REL_BINDS, after_cursor, limit)
             .await?;
-        let mut aliases = Vec::with_capacity(page.edges.len());
-        for edge in page.edges {
-            let tok: Token = serde_json::from_slice(&edge.meta).map_err(|_| Error::Corrupt)?;
-            if edge.dst_id != tok.key("alias")?.into_bytes() {
-                return Err(Error::Corrupt);
-            }
-            aliases.push(tok);
-        }
+        let aliases = decode_bound_alias_edges(page.edges)?;
         Ok(BoundAliasPage {
             aliases,
             next_cursor: page.next_cursor,
@@ -669,11 +932,7 @@ impl ScratchpadsV2 {
         cursor: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<NeighborPage> {
-        let clamped = if limit == 0 {
-            DEFAULT_NEIGHBOR_LIMIT
-        } else {
-            limit.min(MAX_NEIGHBOR_LIMIT)
-        };
+        let clamped = clamp_neighbor_limit(limit);
         let scope: [u8; 32] = Sha256::digest(json(&(&self.namespace, node, relation))?).into();
         let after_cursor = cursor
             .as_deref()
@@ -713,6 +972,9 @@ impl ScratchpadsV2 {
         if page.snapshot_seq != seq {
             return Err(Error::Conflict);
         }
+        if page.truncated && page.next_cursor.is_none() {
+            return Err(Error::Corrupt);
+        }
         page.next_cursor = page.next_cursor.map(|raw| {
             [
                 b"scratch-page/1\0".as_slice(),
@@ -751,20 +1013,34 @@ impl ScratchpadsV2 {
         Ok(true)
     }
 
-    async fn replay_update(&self, key: &[u8], payload: &[u8]) -> Result<Option<Outcome>> {
-        let Some(record) = self
+    async fn replay_update(
+        &self,
+        key: &[u8],
+        legacy_key: &[u8],
+        payload: &[u8],
+        sealed: bool,
+    ) -> Result<Option<Outcome>> {
+        let record = match self
             .client
             .get(&self.namespace, key)
             .await
             .map_err(map_membus_err)?
-        else {
+        {
+            Some(record) => Some(record),
+            None => self
+                .client
+                .get(&self.namespace, legacy_key)
+                .await
+                .map_err(map_membus_err)?,
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
         if record.value != payload {
             return Err(Error::OperationMismatch);
         }
         // Membus assigns one sequence to all writes in the indexed transaction.
-        Ok(Some(Self::outcome(record.meta.version, false)))
+        Ok(Some(Self::outcome(record.meta.version, sealed)))
     }
 
     fn encode_record<T: Serialize>(
@@ -961,10 +1237,13 @@ impl ScratchpadsV2 {
         if s.record.value.owner_claim != req.caller {
             return Err(Error::Unauthorized);
         }
-        let receipt_key =
-            format!("update/{}", digest(&json(&(doc_id, &req.op_id))?)).into_bytes();
+        let receipt_key = update_receipt_key(doc_id, &req.op_id)?;
+        let legacy_key = legacy_update_receipt_key(doc_id, &req.op_id)?;
         let payload = digest(&json(req)?).into_bytes();
-        if let Some(outcome) = self.replay_update(&receipt_key, &payload).await? {
+        if let Some(outcome) = self
+            .replay_update(&receipt_key, &legacy_key, &payload, s.record.value.sealed)
+            .await?
+        {
             return Ok(outcome);
         }
         if self.replay(&s, req)? {
@@ -1017,7 +1296,7 @@ impl ScratchpadsV2 {
         match result {
             Ok(version) => Ok(Self::outcome(version, false)),
             Err(Error::Conflict) => self
-                .replay_update(&receipt_key, &payload)
+                .replay_update(&receipt_key, &legacy_key, &payload, false)
                 .await?
                 .ok_or(Error::Conflict),
             Err(error) => Err(error),
@@ -1026,8 +1305,11 @@ impl ScratchpadsV2 {
 
     /// Execute a scratchpad request with flushed metadata and guarded state transitions.
     ///
-    /// Body writes can precede metadata publication. An update commits its receipt
-    /// and document revision together, so retries can recover the original outcome.
+    /// Body writes can precede metadata publication. An update commits its receipt under
+    /// `update/<sha256(doc_id)>/<sha256(op_id)>` alongside the document revision so retries
+    /// recover the original outcome permanently (even after seal). Cross-owner holder
+    /// attachment is permitted on `Create` and `Pin` for sharing; only the holder's own
+    /// `owner_claim` / `owner_scope` may `Unpin` or close it.
     pub async fn execute(&self, req: &Request) -> Result<Outcome> {
         identifier(&req.op_id)?;
         identifier(&req.caller)?;

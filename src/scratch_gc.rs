@@ -31,10 +31,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use membus::{Ack, Client, ExpectedVersion};
+use membus::{
+    Ack, Client, ExpectedVersion, IndexedMutation, LeaseGrant, LeaseGuard, MembusError,
+    MutationOp, VersionGuard, WriteMutation,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::disk_telemetry::{watermark, ClassTotals, RetentionClass, DEFAULT_IDLE_AFTER_MS};
@@ -55,6 +59,17 @@ pub const GC_RECEIPT_PREFIX: &str = "scratch-gc/v1/";
 /// Default bound on the wait for one run lock before the run is reported as contended.
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// Default TTL of the exclusive Membus lease guarding an in-flight `execute` operation ID.
+pub const DEFAULT_CLAIM_TTL: Duration = Duration::from_secs(30);
+
+/// Safe upper bound for a serialized `GcRecord` (below Membus's 16 MiB value limit).
+const MAX_GC_RECORD_BYTES: usize = 15 * 1024 * 1024;
+
+/// Conservative per-item JSON budget used to avoid exceeding [`MAX_GC_RECORD_BYTES`].
+const ESTIMATED_ITEM_BYTES: usize = 384;
+
+static NEXT_CLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
+
 const BYTES_PER_GB: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +88,9 @@ pub enum GcOutcome {
     TargetAlreadyMet,
     /// The reclaimed (or, for a dry run, selected) bytes cover the deficit.
     TargetReached,
+    /// Eligible payloads covered the deficit at survey time, but skips during removal
+    /// (`changed`, `contended`, or receipt size bound) left the deficit uncovered.
+    TargetShortBySkips,
     /// Every eligible payload together does not cover the deficit.
     TargetUnreachable,
     /// The execution stopped at its first error. Completed removals stay durable.
@@ -108,7 +126,8 @@ pub struct VolumeSpace {
 /// Reads the space of the volume holding a path.
 pub type FreeSpaceProbe = Arc<dyn Fn(&Path) -> Result<VolumeSpace> + Send + Sync>;
 
-/// Called with each selected item immediately before an execution removes it.
+/// Called with each candidate immediately before an execution attempts its lock-held re-check
+/// and removal (including items that subsequently end `Changed` or `Contended`).
 pub type RemovalObserver = Arc<dyn Fn(&GcItem) + Send + Sync>;
 
 /// Probe the real volume through the operating system.
@@ -268,8 +287,10 @@ pub struct GcReceipt {
     #[serde(default)]
     pub runs: RunCounts,
     /// Hashes of runs whose lock another holder kept for the whole lock wait, in the order
-    /// they were met. Nothing in them was classified, selected or removed, and their leases
-    /// are not counted in `sessions`. A run met again at removal is listed once.
+    /// they were met. Runs contended at survey time were not classified, selected or removed
+    /// and their leases are not counted in `sessions`. Runs whose lock was taken after the
+    /// survey and remained held at removal are also appended once, with their skipped payloads
+    /// counted in `skipped.contended`.
     #[serde(default)]
     pub contended_runs: Vec<String>,
     #[serde(default)]
@@ -342,12 +363,97 @@ struct GcRequest {
     policy: GcPolicy,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GcProgress {
+    #[serde(default)]
+    surveyed: bool,
+    #[serde(default)]
+    pre_available_bytes: u64,
+    #[serde(default)]
+    total_bytes: u64,
+    #[serde(default)]
+    deficit_bytes: u64,
+    #[serde(default)]
+    items: Vec<GcItem>,
+    #[serde(default)]
+    files_removed: u64,
+    #[serde(default)]
+    bytes_reclaimed: u64,
+    #[serde(default)]
+    budget_released_bytes: u64,
+    #[serde(default)]
+    missing_payloads: u64,
+    #[serde(default)]
+    selected: CategoryReport,
+    #[serde(default)]
+    skipped_changed: ClassTotals,
+    #[serde(default)]
+    skipped_contended: ClassTotals,
+    #[serde(default)]
+    contended_runs: Vec<String>,
+}
+
+impl GcProgress {
+    fn from_receipt(receipt: &GcReceipt, surveyed: bool) -> Self {
+        Self {
+            surveyed,
+            pre_available_bytes: receipt.pre_available_bytes,
+            total_bytes: receipt.total_bytes,
+            deficit_bytes: receipt.deficit_bytes,
+            items: receipt.items.clone(),
+            files_removed: receipt.files_removed,
+            bytes_reclaimed: receipt.bytes_reclaimed,
+            budget_released_bytes: receipt.budget_released_bytes,
+            missing_payloads: receipt.missing_payloads,
+            selected: receipt.selected.clone(),
+            skipped_changed: receipt.skipped.changed,
+            skipped_contended: receipt.skipped.contended,
+            contended_runs: receipt.contended_runs.clone(),
+        }
+    }
+
+    fn apply_to(&self, receipt: &mut GcReceipt) -> Result<()> {
+        if self.surveyed {
+            receipt.pre_available_bytes = self.pre_available_bytes;
+            receipt.total_bytes = self.total_bytes;
+            receipt.projected_available_bytes = self.pre_available_bytes;
+            receipt.deficit_bytes = self.deficit_bytes;
+        }
+        for item in &self.items {
+            receipt
+                .reclaimable
+                .add(item.category, item.logical_bytes, item.file_bytes)?;
+        }
+        receipt.items = self.items.clone();
+        receipt.files_removed = self.files_removed;
+        receipt.bytes_reclaimed = self.bytes_reclaimed;
+        receipt.bytes_reclaimed_gb = decimal_gb(self.bytes_reclaimed);
+        receipt.budget_released_bytes = self.budget_released_bytes;
+        receipt.missing_payloads = self.missing_payloads;
+        receipt.selected = self.selected.clone();
+        receipt.skipped.changed = self.skipped_changed;
+        receipt.skipped.contended = self.skipped_contended;
+        receipt.contended_runs = self.contended_runs.clone();
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum GcState {
-    /// Written before anything is removed. A replay adopts it and runs again.
+    /// Written before anything is removed under an exclusive Membus lease. Concurrent
+    /// callers with the same operation ID are refused with `Error::PendingConflict` while
+    /// the lease is live; once expired after a crash, a replay adopts the checkpointed
+    /// removals and finishes the collection.
     Started {
         started_at_ms: u64,
+        #[serde(default)]
+        claimant: String,
+        #[serde(default)]
+        lease_generation: u64,
+        #[serde(default)]
+        progress: Box<GcProgress>,
     },
     Finished(Box<GcReceipt>),
 }
@@ -357,6 +463,89 @@ enum GcState {
 struct GcRecord {
     request: GcRequest,
     state: GcState,
+}
+
+struct OpClaim {
+    key: Vec<u8>,
+    request: GcRequest,
+    claimant: String,
+    grant: LeaseGrant,
+    ttl_ms: u64,
+}
+
+struct OpCheckpoint {
+    claim: OpClaim,
+    started_at_ms: u64,
+    version: u64,
+    surveyed: bool,
+    next_renew: tokio::time::Instant,
+}
+
+impl OpCheckpoint {
+    fn new(claim: OpClaim, started_at_ms: u64, version: u64, surveyed: bool) -> Self {
+        let half = Duration::from_millis((claim.ttl_ms / 2).max(1));
+        Self {
+            claim,
+            started_at_ms,
+            version,
+            surveyed,
+            next_renew: tokio::time::Instant::now() + half,
+        }
+    }
+
+    async fn renew_if_needed(&mut self, client: &Client, namespace: &str) -> Result<()> {
+        if tokio::time::Instant::now() >= self.next_renew {
+            let renewed = client
+                .renew_lease(
+                    namespace,
+                    &self.claim.grant.resource,
+                    &self.claim.grant.holder,
+                    self.claim.grant.generation,
+                    &self.claim.grant.token,
+                    self.claim.ttl_ms,
+                )
+                .await
+                .map_err(map_gc_membus_err)?;
+            self.claim.grant = renewed;
+            let half = Duration::from_millis((self.claim.ttl_ms / 2).max(1));
+            self.next_renew = tokio::time::Instant::now() + half;
+        }
+        Ok(())
+    }
+
+    async fn save(&mut self, gc: &ScratchGc, receipt: &GcReceipt) -> Result<()> {
+        self.renew_if_needed(&gc.client, &gc.namespace).await?;
+        let started = GcRecord {
+            request: self.claim.request.clone(),
+            state: GcState::Started {
+                started_at_ms: self.started_at_ms,
+                claimant: self.claim.claimant.clone(),
+                lease_generation: self.claim.grant.generation,
+                progress: Box::new(GcProgress::from_receipt(receipt, self.surveyed)),
+            },
+        };
+        self.version = gc
+            .store_leased(
+                &self.claim.key,
+                ExpectedVersion::Version(self.version),
+                &self.claim.grant,
+                &started,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+fn map_gc_membus_err(err: MembusError) -> Error {
+    match err {
+        MembusError::LeaseHeld { .. } => Error::PendingConflict,
+        other => map_membus_err(other),
+    }
+}
+
+fn unique_claimant(started_at_ms: u64) -> String {
+    let seq = NEXT_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("gc-{}-{started_at_ms}-{seq}", std::process::id())
 }
 
 struct Candidate {
@@ -389,6 +578,7 @@ pub struct ScratchGc {
     observer: Option<RemovalObserver>,
     volume_guarded: bool,
     lock_wait: Duration,
+    claim_ttl: Duration,
 }
 
 impl ScratchGc {
@@ -405,6 +595,7 @@ impl ScratchGc {
             observer: None,
             volume_guarded: false,
             lock_wait: DEFAULT_LOCK_WAIT,
+            claim_ttl: DEFAULT_CLAIM_TTL,
         })
     }
 
@@ -415,13 +606,20 @@ impl ScratchGc {
         self
     }
 
+    /// Set the TTL of the exclusive Membus lease guarding an in-flight `execute` operation ID.
+    pub fn with_claim_ttl(mut self, ttl: Duration) -> Self {
+        self.claim_ttl = ttl.max(Duration::from_millis(1));
+        self
+    }
+
     /// Replace the volume probe, for example to model a volume in tests.
     pub fn with_probe(mut self, probe: FreeSpaceProbe) -> Self {
         self.probe = probe;
         self
     }
 
-    /// Observe each selected item immediately before an execution removes it.
+    /// Observe each candidate immediately before an execution attempts its lock-held re-check
+    /// and removal (including items that subsequently end `Changed` or `Contended`).
     pub fn with_removal_observer(mut self, observer: RemovalObserver) -> Self {
         self.observer = Some(observer);
         self
@@ -442,15 +640,22 @@ impl ScratchGc {
     /// Report what an execution with the same policy would remove. Changes nothing.
     pub async fn dry_run(&self, policy: GcPolicy) -> Result<GcReceipt> {
         let mut receipt = self.begin(GcMode::DryRun, None, policy)?;
-        self.collect(&mut receipt).await?;
+        self.collect(&mut receipt, None).await?;
         self.finish(&mut receipt)?;
         Ok(receipt)
     }
 
-    /// Remove the selection and store the receipt under `op_id`. A replay with the same
-    /// request returns the stored receipt and removes nothing more; a different request
-    /// under the same ID is refused. A failed execution returns and stores a receipt with
-    /// [`GcOutcome::Failed`] that lists every removal completed before the error.
+    /// Remove eligible payloads until the deficit is covered and store the receipt under
+    /// `op_id`.
+    ///
+    /// A replay after completion with the same request returns the stored receipt and removes
+    /// nothing more; a different request under the same ID is refused. While an execution is
+    /// still live under its exclusive Membus lease, a concurrent call with the same ID fails
+    /// with [`Error::PendingConflict`] without surveying. If a prior attempt crashed and its
+    /// lease expired, a replay adopts the durably checkpointed removals and finishes the
+    /// collection so the final receipt accounts for every removal performed under `op_id`.
+    /// A failed execution returns and stores a receipt with [`GcOutcome::Failed`] that lists
+    /// every removal and durable budget release completed before the error.
     pub async fn execute(&self, op_id: &str, policy: GcPolicy) -> Result<GcReceipt> {
         identifier(op_id)?;
         let request = GcRequest {
@@ -460,31 +665,141 @@ impl ScratchGc {
             op_id: op_id.into(),
             policy,
         };
-        let key = self.receipt_key(op_id)?;
-        let mut receipt = self.begin(GcMode::Execute, Some(op_id), policy)?;
-        let version = match self.client.get(&self.namespace, &key).await {
+        let (key, claim_resource) = self.receipt_keys(op_id)?;
+        if let Some(finished) = self.read_finished(&key, &request).await? {
+            return Ok(finished);
+        }
+        let receipt = self.begin(GcMode::Execute, Some(op_id), policy)?;
+        let claimant = unique_claimant(receipt.started_at_ms);
+        let ttl_ms = self.claim_ttl.as_millis().clamp(1, u64::MAX as u128) as u64;
+        let grant = match self
+            .client
+            .acquire_lease(&self.namespace, &claim_resource, &claimant, ttl_ms)
+            .await
+        {
+            Ok(grant) => grant,
+            Err(MembusError::LeaseHeld { .. }) => {
+                if let Some(finished) = self.read_finished(&key, &request).await? {
+                    return Ok(finished);
+                }
+                return Err(Error::PendingConflict);
+            }
+            Err(err) => return Err(map_gc_membus_err(err)),
+        };
+        let release_resource = grant.resource.clone();
+        let release_holder = grant.holder.clone();
+        let release_gen = grant.generation;
+        let release_token = grant.token.clone();
+        let claim = OpClaim {
+            key,
+            request,
+            claimant,
+            grant,
+            ttl_ms,
+        };
+        let outcome = self.execute_claimed(claim, receipt).await;
+        let _ = self
+            .client
+            .release_lease(
+                &self.namespace,
+                &release_resource,
+                &release_holder,
+                release_gen,
+                &release_token,
+            )
+            .await;
+        outcome
+    }
+
+    async fn read_finished(
+        &self,
+        key: &[u8],
+        request: &GcRequest,
+    ) -> Result<Option<GcReceipt>> {
+        match self.client.get(&self.namespace, key).await {
             Ok(Some(row)) => {
-                let (version, record): (_, GcRecord) = decode(&row)?;
-                if record.request != request {
+                let (_, record): (_, GcRecord) = decode(&row)?;
+                if record.request != *request {
                     return Err(Error::OperationMismatch);
                 }
                 match record.state {
-                    GcState::Finished(stored) => return Ok(*stored),
-                    GcState::Started { .. } => version,
+                    GcState::Finished(stored) => Ok(Some(*stored)),
+                    GcState::Started { .. } => Ok(None),
                 }
             }
-            Ok(None) => {
-                let started = GcRecord {
-                    request: request.clone(),
-                    state: GcState::Started {
-                        started_at_ms: receipt.started_at_ms,
-                    },
-                };
-                self.store(&key, ExpectedVersion::Absent, &started).await?
-            }
-            Err(err) => return Err(map_membus_err(err)),
-        };
-        if let Err(err) = self.collect(&mut receipt).await {
+            Ok(None) => Ok(None),
+            Err(err) => Err(map_membus_err(err)),
+        }
+    }
+
+    async fn execute_claimed(
+        &self,
+        claim: OpClaim,
+        mut receipt: GcReceipt,
+    ) -> Result<GcReceipt> {
+        let (version, started_at_ms, surveyed) =
+            match self.client.get(&self.namespace, &claim.key).await {
+                Ok(Some(row)) => {
+                    let (version, record): (_, GcRecord) = decode(&row)?;
+                    if record.request != claim.request {
+                        return Err(Error::OperationMismatch);
+                    }
+                    match record.state {
+                        GcState::Finished(stored) => return Ok(*stored),
+                        GcState::Started {
+                            started_at_ms,
+                            progress,
+                            ..
+                        } => {
+                            receipt.started_at_ms = started_at_ms;
+                            progress.apply_to(&mut receipt)?;
+                            let surveyed = progress.surveyed;
+                            let adopted = GcRecord {
+                                request: claim.request.clone(),
+                                state: GcState::Started {
+                                    started_at_ms,
+                                    claimant: claim.claimant.clone(),
+                                    lease_generation: claim.grant.generation,
+                                    progress,
+                                },
+                            };
+                            let new_ver = self
+                                .store_leased(
+                                    &claim.key,
+                                    ExpectedVersion::Version(version),
+                                    &claim.grant,
+                                    &adopted,
+                                )
+                                .await?;
+                            (new_ver, started_at_ms, surveyed)
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let started_at_ms = receipt.started_at_ms;
+                    let started = GcRecord {
+                        request: claim.request.clone(),
+                        state: GcState::Started {
+                            started_at_ms,
+                            claimant: claim.claimant.clone(),
+                            lease_generation: claim.grant.generation,
+                            progress: Box::default(),
+                        },
+                    };
+                    let new_ver = self
+                        .store_leased(
+                            &claim.key,
+                            ExpectedVersion::Absent,
+                            &claim.grant,
+                            &started,
+                        )
+                        .await?;
+                    (new_ver, started_at_ms, false)
+                }
+                Err(err) => return Err(map_membus_err(err)),
+            };
+        let mut checkpoint = OpCheckpoint::new(claim, started_at_ms, version, surveyed);
+        if let Err(err) = self.collect(&mut receipt, Some(&mut checkpoint)).await {
             receipt.outcome = GcOutcome::Failed;
             receipt.error = Some(err.to_string());
         }
@@ -492,12 +807,20 @@ impl ScratchGc {
             receipt.outcome = GcOutcome::Failed;
             receipt.error.get_or_insert(err.to_string());
         }
+        checkpoint
+            .renew_if_needed(&self.client, &self.namespace)
+            .await?;
         let finished = GcRecord {
-            request,
+            request: checkpoint.claim.request.clone(),
             state: GcState::Finished(Box::new(receipt.clone())),
         };
-        self.store(&key, ExpectedVersion::Version(version), &finished)
-            .await?;
+        self.store_leased(
+            &checkpoint.claim.key,
+            ExpectedVersion::Version(checkpoint.version),
+            &checkpoint.claim.grant,
+            &finished,
+        )
+        .await?;
         Ok(receipt)
     }
 
@@ -544,15 +867,22 @@ impl ScratchGc {
     }
 
     /// Survey, select and (for an execution) remove. Progress stays in `receipt` on error.
-    async fn collect(&self, receipt: &mut GcReceipt) -> Result<()> {
-        let space = (self.probe)(&self.root)?;
-        receipt.pre_available_bytes = space.available_bytes;
-        receipt.total_bytes = space.total_bytes;
-        receipt.projected_available_bytes = space.available_bytes;
-        receipt.deficit_bytes = receipt
-            .policy
-            .target_free_bytes
-            .saturating_sub(space.available_bytes);
+    async fn collect(
+        &self,
+        receipt: &mut GcReceipt,
+        mut checkpoint: Option<&mut OpCheckpoint>,
+    ) -> Result<()> {
+        let prior_surveyed = checkpoint.as_ref().is_some_and(|cp| cp.surveyed);
+        if !prior_surveyed {
+            let space = (self.probe)(&self.root)?;
+            receipt.pre_available_bytes = space.available_bytes;
+            receipt.total_bytes = space.total_bytes;
+            receipt.projected_available_bytes = space.available_bytes;
+            receipt.deficit_bytes = receipt
+                .policy
+                .target_free_bytes
+                .saturating_sub(space.available_bytes);
+        }
         let mut candidates = self.survey(receipt).await?;
         candidates.sort_by(|a, b| {
             (a.payload.eligible_at_ms, &a.run, &a.payload.id).cmp(&(
@@ -567,34 +897,72 @@ impl ScratchGc {
                 .reclaimable
                 .add(p.category, p.logical_bytes, p.file_bytes)?;
         }
-        let sizes: Vec<u64> = candidates
-            .iter()
-            .map(|c| c.payload.file_bytes.unwrap_or(0))
-            .collect();
-        let selected = select(&sizes, receipt.deficit_bytes);
-        for skipped in &candidates[selected..] {
-            receipt
-                .skipped
-                .beyond_target
-                .add(skipped.payload.logical_bytes)?;
+        if let Some(cp) = checkpoint.as_deref_mut() {
+            if !cp.surveyed {
+                cp.surveyed = true;
+                cp.save(self, receipt).await?;
+            }
         }
-        candidates.truncate(selected);
-        for candidate in candidates {
-            let file_bytes = match receipt.mode {
-                GcMode::DryRun => candidate.payload.file_bytes,
-                GcMode::Execute => {
+        match receipt.mode {
+            GcMode::DryRun => {
+                let sizes: Vec<u64> = candidates
+                    .iter()
+                    .map(|c| c.payload.file_bytes.unwrap_or(0))
+                    .collect();
+                let selected = select(&sizes, receipt.deficit_bytes);
+                for skipped in &candidates[selected..] {
+                    receipt
+                        .skipped
+                        .beyond_target
+                        .add(skipped.payload.logical_bytes)?;
+                }
+                candidates.truncate(selected);
+                for candidate in candidates {
+                    let file_bytes = candidate.payload.file_bytes;
+                    record_removal(receipt, candidate.item(file_bytes))?;
+                }
+            }
+            GcMode::Execute => {
+                let mut record_bound_reached = false;
+                for candidate in candidates {
+                    if receipt.bytes_reclaimed >= receipt.deficit_bytes || record_bound_reached {
+                        receipt
+                            .skipped
+                            .beyond_target
+                            .add(candidate.payload.logical_bytes)?;
+                        continue;
+                    }
+                    if near_record_limit(receipt)? {
+                        record_bound_reached = true;
+                        receipt
+                            .skipped
+                            .beyond_target
+                            .add(candidate.payload.logical_bytes)?;
+                        continue;
+                    }
                     if let Some(observer) = &self.observer {
                         observer(&candidate.item(candidate.payload.file_bytes));
                     }
                     let run = self.run(&candidate.run);
                     match run.reclaim(&candidate.payload, self.lock_wait).await? {
-                        Reclaimed::Removed { file_bytes } => file_bytes,
+                        Reclaimed::Removed { file_bytes } => {
+                            record_removal(receipt, candidate.item(file_bytes))?;
+                            if let Some(cp) = checkpoint.as_deref_mut() {
+                                cp.save(self, receipt).await?;
+                            }
+                        }
+                        Reclaimed::UnlinkFailedAfterBudgetRelease(err) => {
+                            record_budget_release_only(receipt, candidate.item(None))?;
+                            if let Some(cp) = checkpoint.as_deref_mut() {
+                                cp.save(self, receipt).await?;
+                            }
+                            return Err(err);
+                        }
                         Reclaimed::Changed => {
                             receipt
                                 .skipped
                                 .changed
                                 .add(candidate.payload.logical_bytes)?;
-                            continue;
                         }
                         Reclaimed::Contended => {
                             receipt
@@ -604,17 +972,17 @@ impl ScratchGc {
                             if !receipt.contended_runs.contains(&candidate.run) {
                                 receipt.contended_runs.push(candidate.run);
                             }
-                            continue;
                         }
                     }
                 }
-            };
-            record_removal(receipt, candidate.item(file_bytes))?;
+            }
         }
         receipt.outcome = if receipt.deficit_bytes == 0 {
             GcOutcome::TargetAlreadyMet
         } else if receipt.bytes_reclaimed >= receipt.deficit_bytes {
             GcOutcome::TargetReached
+        } else if receipt.reclaimable.total.file_bytes >= receipt.deficit_bytes {
+            GcOutcome::TargetShortBySkips
         } else {
             GcOutcome::TargetUnreachable
         };
@@ -755,17 +1123,42 @@ impl ScratchGc {
         Ok(())
     }
 
-    fn receipt_key(&self, op_id: &str) -> Result<Vec<u8>> {
+    fn receipt_keys(&self, op_id: &str) -> Result<(Vec<u8>, String)> {
         let scope = json(&(&self.namespace, &self.root_binding, &self.owner, op_id))?;
-        Ok(format!("{GC_RECEIPT_PREFIX}{}", digest(&scope)).into_bytes())
+        let hash = digest(&scope);
+        let key = format!("{GC_RECEIPT_PREFIX}{hash}").into_bytes();
+        let claim = format!("{GC_RECEIPT_PREFIX}claim/{hash}");
+        Ok((key, claim))
     }
 
-    async fn store(&self, key: &[u8], expected: ExpectedVersion, record: &GcRecord) -> Result<u64> {
+    async fn store_leased(
+        &self,
+        key: &[u8],
+        expected: ExpectedVersion,
+        grant: &LeaseGrant,
+        record: &GcRecord,
+    ) -> Result<u64> {
+        let value = json(record)?;
+        let guards = vec![VersionGuard {
+            namespace: self.namespace.clone(),
+            key: key.to_vec(),
+            expected,
+        }];
+        let lease_guards = vec![LeaseGuard::from_grant(grant)];
+        let mutations = vec![IndexedMutation {
+            mutation: WriteMutation {
+                namespace: self.namespace.clone(),
+                key: key.to_vec(),
+                op: MutationOp::Put { value },
+            },
+            indexes: None,
+            search_op: None,
+        }];
         let commit = self
             .client
-            .cas(&self.namespace, key, &json(record)?, Ack::Flush, expected)
+            .commit_indexed_tx_with_leases(guards, lease_guards, mutations, Ack::Flush)
             .await
-            .map_err(map_membus_err)?;
+            .map_err(map_gc_membus_err)?;
         commit.versions.first().copied().ok_or(Error::Corrupt)
     }
 }
@@ -834,6 +1227,24 @@ fn record_removal(receipt: &mut GcReceipt, item: GcItem) -> Result<()> {
         .add(item.category, item.logical_bytes, item.file_bytes)?;
     receipt.items.push(item);
     Ok(())
+}
+
+/// Record a durable orphan tombstone budget release whose subsequent file unlink failed,
+/// without claiming the file was unlinked or missing.
+fn record_budget_release_only(receipt: &mut GcReceipt, item: GcItem) -> Result<()> {
+    receipt.budget_released_bytes = checked(receipt.budget_released_bytes, item.logical_bytes)?;
+    receipt
+        .selected
+        .add(item.category, item.logical_bytes, None)?;
+    receipt.items.push(item);
+    Ok(())
+}
+
+fn near_record_limit(receipt: &GcReceipt) -> Result<bool> {
+    if receipt.items.len().saturating_mul(ESTIMATED_ITEM_BYTES) < MAX_GC_RECORD_BYTES / 2 {
+        return Ok(false);
+    }
+    Ok(json(receipt)?.len().saturating_add(4096) >= MAX_GC_RECORD_BYTES)
 }
 
 fn checked(total: u64, more: u64) -> Result<u64> {

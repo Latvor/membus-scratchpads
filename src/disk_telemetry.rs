@@ -12,15 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::v2_resident::{DocumentV2, ScratchpadsV2, MAX_NEIGHBOR_LIMIT};
+use crate::v2_resident::{DocumentV2, ScratchpadsV2};
 use crate::watermark_policy::WatermarkPolicy;
 use crate::{Error, Holder, Result};
 
 /// Time without a write after which an unfinished scratchpad is reported as idle (1 hour).
 pub const DEFAULT_IDLE_AFTER_MS: u64 = 60 * 60 * 1000;
-
-/// Times a holder enumeration restarts after a concurrent edge change before giving up.
-const ENUMERATION_RESTARTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,11 +188,20 @@ impl ReclaimPlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldScratchpad {
     pub doc_id: String,
+    /// Document owner claim, attributing cross-owner attachments explicitly.
+    #[serde(default)]
+    pub owner_claim: String,
     pub class: RetentionClass,
     /// Exact CAS body length referenced by the current edition.
     pub body_bytes: u64,
     /// Exact stored metadata record length.
     pub metadata_bytes: u64,
+    /// Count of permanent per-document update replay receipts stored for this document.
+    #[serde(default)]
+    pub update_receipts: u64,
+    /// Exact stored byte total of those permanent update replay receipts.
+    #[serde(default)]
+    pub update_receipt_bytes: u64,
     pub written_at_ms: u64,
     /// Open pins on the same document held by other holders.
     pub other_open_pins: u64,
@@ -248,16 +254,21 @@ pub async fn session_telemetry(
             None => RetentionClass::unfinished(stat.written_at_ms, observed_at_ms, idle_after_ms),
         };
         let reconcile_would_seal = closure_ref.is_some() && seal_ready(core, doc).await?;
+        let (update_receipts, update_receipt_bytes) = core.update_receipt_stats(&doc_id).await?;
         let bytes = doc
             .body_len
             .checked_add(stat.stored_bytes)
+            .and_then(|total| total.checked_add(update_receipt_bytes))
             .ok_or(Error::Corrupt)?;
         footprint.add(class, bytes)?;
         scratchpads.push(HeldScratchpad {
             doc_id,
+            owner_claim: doc.owner_claim.clone(),
             class,
             body_bytes: doc.body_len,
             metadata_bytes: stat.stored_bytes,
+            update_receipts,
+            update_receipt_bytes,
             written_at_ms: stat.written_at_ms,
             other_open_pins: doc
                 .pins
@@ -295,7 +306,10 @@ pub async fn session_reclaim_plan(core: &ScratchpadsV2, holder: &Holder) -> Resu
         telemetry.observed_at_ms,
     );
     for pad in telemetry.scratchpads {
-        let bytes = pad.body_bytes.saturating_add(pad.metadata_bytes);
+        let bytes = pad
+            .body_bytes
+            .saturating_add(pad.metadata_bytes)
+            .saturating_add(pad.update_receipt_bytes);
         match (&telemetry.closure_ref, pad.reconcile_would_seal) {
             (Some(witness), true) => plan.offer(ReclaimCandidate {
                 id: pad.doc_id,
@@ -329,30 +343,9 @@ async fn seal_ready(core: &ScratchpadsV2, doc: &DocumentV2) -> Result<bool> {
     Ok(true)
 }
 
-/// Enumerate the holder's open-pin documents, restarting when a concurrent edge change
-/// invalidates the snapshot-bound cursor.
+/// Enumerate all of the holder's open-pin documents under one server-pinned MVCC snapshot.
 async fn held_doc_ids(core: &ScratchpadsV2, holder: &Holder) -> Result<Vec<String>> {
-    'restart: for _ in 0..ENUMERATION_RESTARTS {
-        let mut ids = Vec::new();
-        let mut cursor = None;
-        loop {
-            match core
-                .list_held_by_holder(holder, cursor, MAX_NEIGHBOR_LIMIT)
-                .await
-            {
-                Ok(page) => {
-                    ids.extend(page.doc_ids);
-                    match page.next_cursor {
-                        Some(next) => cursor = Some(next),
-                        None => return Ok(ids),
-                    }
-                }
-                Err(Error::Conflict) => continue 'restart,
-                Err(err) => return Err(err),
-            }
-        }
-    }
-    Err(Error::Conflict)
+    Ok(core.list_all_held_by_holder(holder).await?.doc_ids)
 }
 
 #[cfg(test)]

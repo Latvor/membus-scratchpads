@@ -142,7 +142,7 @@ operation ID returns the stored receipt.
 
 ### `v2_resident::ScratchpadsV2` (`membus.scratchpads/2`)
 
-Built directly on `membus` v2 (`195d00d53d5a2231ab75d08911e214d2ab56bf2b`):
+Built directly on the `membus` v2 revision pinned in `Cargo.toml`:
 
 - **Single-Tx Atomic Create & Pin (`commit_indexed_tx` + `VersionGuard` + `Ack::Flush`):**
   Every referenced `holder` (and open bound sessions for an `Alias`) is guarded as

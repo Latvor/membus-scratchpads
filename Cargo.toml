@@ -6,7 +6,7 @@ description = "Exact-ID held documents and explicit closure over membus v2"
 
 [dependencies]
 fs4 = "0.8.4"
-membus = { git = "https://github.com/nestharus/membus", rev = "da188004fc5079cfdf4a456c5725ed99f74c9325" }
+membus = { git = "https://github.com/Latvor/membus", rev = "da188004fc5079cfdf4a456c5725ed99f74c9325" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"

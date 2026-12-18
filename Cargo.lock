@@ -1630,7 +1630,7 @@ dependencies = [
 [[package]]
 name = "membus"
 version = "2.0.0"
-source = "git+https://github.com/nestharus/membus?rev=da188004fc5079cfdf4a456c5725ed99f74c9325#da188004fc5079cfdf4a456c5725ed99f74c9325"
+source = "git+https://github.com/Latvor/membus?rev=da188004fc5079cfdf4a456c5725ed99f74c9325#da188004fc5079cfdf4a456c5725ed99f74c9325"
 dependencies = [
  "axum",
  "base64 0.22.1",

@@ -192,7 +192,7 @@ Built directly on the `membus` v2 revision pinned in `Cargo.toml`:
   MVCC snapshot so unrelated namespace writes never conflict. Standalone page calls
   (`list_held_by_holder` / `list_aliases_for_session`) remain available with opaque
   snapshot-bound cursors.
-- **Resident Contract:** See [the frozen v2 resident contract](docs/V2-RESIDENT-CONTRACT.json),
+- **Resident Contract:** See [the frozen v2 resident contract](docs/RESIDENT-CONTRACT.json),
   printed by `scratch contract --v2` with exact SHA-256
   `c36bcfb1e0820b38c95239f0643dbc01894f2604d74beebff0b68b4f5a2f4edd`. The CLI accepts
   this digest and retains the frozen v1 digest below as a compatibility token.
@@ -218,31 +218,30 @@ lineup run --uses cpu=8,mem=8 -- python -B tools/verify.py verify
 git push origin main
 ```
 
-Install the adapter after installing the checkout's Pushscreen hook. The adapter
-passes Git's original arguments and ref tuples to the existing hook, then
-requires a successful Windows receipt for each outgoing commit. Initial refs
-require the same full-tree verification as updates. Deletions still go through
-Pushscreen. Receipts and command logs are written under the configured scratch
-directory.
+The installed pre-push adapter requires a successful Windows receipt for each
+outgoing commit and passes Git's original arguments and ref tuples to any hook
+already present in the checkout. Initial refs require the same full-tree
+verification as updates, and deletions still go through the existing hook.
+Receipts and command logs are written under the configured scratch directory.
 
 For verification before commit, stage the complete candidate and pass
 `verify --staged` to the same lineup command. After committing, run
 `python -B tools/verify.py bind-staged` to attach the result to a clean commit
 with the exact tested tree and parent.
 
-The Windows runner scans Cargo manifests and lockfiles for prohibited SQLite
+The Windows runner scans Cargo manifests and lockfiles for prohibited embedded-database
 dependencies, validates the checked-in semantic profile and baseline, runs
 locked Clippy for all targets with warnings denied, and runs the full locked
 Cargo test suite.
 
 ## Semantic Quality Controls
 
-This repository tracks architectural layer boundaries, hotspot scores, circular dependency counts, lint suppression hygiene, and write-target isolation using [semantic-profiler](https://github.com/nestharus/semantic-profiler) via `semantic-profile.json` and `semantic-baseline.json`.
+This repository declares architectural layer boundaries, hotspot budgets, circular dependency counts, lint suppression hygiene, and write-target isolation in `semantic-profile.json`, with the recorded measurements in `semantic-baseline.json`.
 
-To verify all declared architectural budgets and compare against the committed baseline:
+To validate the stored profile and baseline for consistency (schema, layer declarations, budgets, and that every production file is layered), run from the repository root:
 
-```sh
-semantic-profiler check . --require-profile --base semantic-baseline.json
+```powershell
+pwsh -NoProfile -File tools/check-semantic-controls.ps1
 ```
 
-Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-membus-scratchpads`).
+The baseline was measured by the maintainers' own analysis tooling, which this edition does not distribute; the check above does not require it.

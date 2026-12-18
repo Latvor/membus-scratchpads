@@ -43,7 +43,7 @@ tokio::task_local! {
 pub const PROTOCOL_V2: &str = "membus.scratchpads/2";
 
 /// Frozen `membus.scratchpads/2` resident and CLI contract document.
-pub const CONTRACT_V2: &[u8] = include_bytes!("../docs/V2-RESIDENT-CONTRACT.json");
+pub const CONTRACT_V2: &[u8] = include_bytes!("../docs/RESIDENT-CONTRACT.json");
 
 /// Exact SHA-256 hex digest of [`CONTRACT_V2`].
 pub const CONTRACT_V2_SHA256: &str =

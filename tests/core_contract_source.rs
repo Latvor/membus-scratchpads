@@ -43,13 +43,13 @@ fn v2_resident_contract_digest_and_attributed_files_exist() {
         if trimmed.starts_with("src/") || trimmed.starts_with("docs/") {
             assert!(
                 root.join(trimmed).is_file(),
-                "V2-RESIDENT-CONTRACT attributes missing file: {trimmed}"
+                "RESIDENT-CONTRACT attributes missing file: {trimmed}"
             );
             checked += 1;
         }
     }
     assert!(
         checked >= 8,
-        "expected V2-RESIDENT-CONTRACT to attribute all built source modules, checked {checked}"
+        "expected RESIDENT-CONTRACT to attribute all built source modules, checked {checked}"
     );
 }

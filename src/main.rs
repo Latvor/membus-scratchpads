@@ -1393,8 +1393,8 @@ mod cli_tests {
     fn rejects_remote_unc_and_malformed_named_pipes() {
         let d = contract_digest();
         let bad_pipes = [
-            r"\\attacker\pipe\evil",
-            r"\\192.168.1.5\pipe\scratch",
+            r"\\remote.example\pipe\scratch",
+            r"\\192.0.2.5\pipe\scratch",
             r"\\?\pipe\scratch",
             r"\\.\pipe\",
             r"\\.\pipe\LOCAL\",

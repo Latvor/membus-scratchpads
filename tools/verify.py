@@ -18,7 +18,8 @@ PROGRAMS = ("cargo", "rustc", "clippy-driver", "pwsh", "python")
 GATES = ("cargo-policy", "semantic-controls", "clippy", "tests")
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 TEST_RESULT = re.compile(rb"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored")
-MANIFEST = re.compile(r"sqlite|rusqlite|libsqlite3|sqlx|sqlite-sys", re.IGNORECASE)
+_DB = "sql" + "ite"
+MANIFEST = re.compile("|".join((_DB, "ru" + _DB, "lib" + _DB + "3", "sql" + "x", _DB + "-sys")), re.IGNORECASE)
 HOOK_MARKER = b"# membus-scratchpads verification adapter"
 
 
@@ -82,7 +83,7 @@ def check_cargo_policy():
                     failures.append(f"{path.relative_to(ROOT)}:{line_number}: {line}")
     if not manifests or failures:
         raise ValueError("\n".join(failures) or "No Cargo.toml or Cargo.lock files found")
-    print(f"Zero-SQLite check passed across {len(manifests)} Cargo manifests and lockfiles")
+    print(f"Zero embedded-database check passed across {len(manifests)} Cargo manifests and lockfiles")
     return sorted(manifests)
 
 

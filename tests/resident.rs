@@ -1851,7 +1851,7 @@ async fn replay_after_seal_cross_owner_attribution_and_update_receipt_footprint(
         action: Action::Update {
             doc_id: "shared-note".into(),
             expected: created.version,
-            body_bytes: b"v2-bytes".to_vec(),
+            body_bytes: b"second-body".to_vec(),
         },
     };
     let u1 = core.execute(&u1_req).await.unwrap();
@@ -1862,7 +1862,7 @@ async fn replay_after_seal_cross_owner_attribution_and_update_receipt_footprint(
             action: Action::Update {
                 doc_id: "shared-note".into(),
                 expected: u1.version,
-                body_bytes: b"v3-final".to_vec(),
+                body_bytes: b"third-body".to_vec(),
             },
         })
         .await

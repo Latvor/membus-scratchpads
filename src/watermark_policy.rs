@@ -719,7 +719,7 @@ mod tests {
         value["membus_scratchpads"]["repository"] = "membus".into();
         rejects(&value);
 
-        for commit in ["fd3f89c", "FD3F89C34C172D5EBEC4C18B314B98C67D628C30", ""] {
+        for commit in ["0000000", "ABCDEF0123456789ABCDEF0123456789ABCDEF01", ""] {
             let mut value = valid();
             value["membus_scratchpads"]["commit"] = commit.into();
             rejects(&value);

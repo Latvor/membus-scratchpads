@@ -1322,11 +1322,11 @@ mod tests {
         assert_eq!(id(r"\\?\D:\scratch"), id(r"D:\scratch"));
         assert_ne!(id(r"\\?\C:\scratch"), id(r"\\?\D:\scratch"));
         assert_eq!(
-            id(r"\\?\UNC\host\share\a"),
-            id(r"\\HOST\SHARE\b"),
+            id(r"\\?\UNC\server.example\share-a\a"),
+            id(r"\\SERVER.EXAMPLE\SHARE-A\b"),
             "verbatim and plain UNC name the same share"
         );
-        assert_ne!(id(r"\\host\one\a"), id(r"\\host\two\a"));
+        assert_ne!(id(r"\\server.example\share-a\a"), id(r"\\server.example\share-b\a"));
         assert_eq!(id(r"relative\path"), None);
     }
 
